@@ -95,7 +95,18 @@ bool install(Module& mod, std::string& err) {
             list.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         }
     }
-    if (list.find("main+") == std::string::npos) return true;
+    // MH Stories 3 (main build A95373DF) with nothing set: the probes on its null-texture crash (the texture creator at
+    // main+0x525838 returns null and main+0x70808a8 dies on it). sondas = off in mhs3.ini: none.
+    static const uint8_t kMhs3Build[4] = {0xa9, 0x53, 0x73, 0xdf};
+    if (list.empty() && memcmp(mod.build_id, kMhs3Build, sizeof kMhs3Build) == 0) {
+        list = "main+0x7080858 5 x0=0\nmain+0x525e04 5 x0=0\nmain+0x526504 5 x0=0\nmain+0x526e10 5 x0=0\n"
+               "main+0x525adc 5 x23=0\nmain+0x525ee4 5 x23=0\n";
+        printf("[sonda] las de MH Stories 3 por defecto (sondas = off en mhs3.ini: ninguna)\n");
+    }
+    if (list.find("main+") == std::string::npos) {
+        printf("[sonda] ninguna\n");
+        return true;
+    }
     std::istringstream in(list);
     // Al final del área de parches; los stubs de TLS van desde el principio (tls.cpp comprueba que no lleguen).
     uint8_t* area = mod.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize;
