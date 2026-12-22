@@ -78,7 +78,10 @@ bool install(Module& mod, std::string& err) {
     g_base = reinterpret_cast<uint64_t>(mod.base), g_size = mod.size;
     const char* data = getenv("NIER_DATA");
     std::ifstream in(std::string(data ? data : ".") + "/sondas");
-    if (!in) return true;
+    if (!in) {
+        printf("[sonda] sin fichero sondas (Settings → Debug → Code probes)\n");
+        return true;
+    }
     // Al final del área de parches; los stubs de TLS van desde el principio (tls.cpp comprueba que no lleguen).
     uint8_t* area = mod.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize;
     auto* veneer = reinterpret_cast<uint32_t*>(area);

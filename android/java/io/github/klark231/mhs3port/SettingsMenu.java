@@ -1434,6 +1434,30 @@ final class SettingsMenu {
 
     private void buildDebug() {
         header(tr("Debug", "调试"));
+        // The probes file (runtime/src/loader/probe.h), written by the app: a file Termux puts in the folder may be
+        // invisible to the app (Android's per-app storage), so it's edited here.
+        action(tr("Code probes", "代码探针"),
+                tr("One per line: main+offset [count] [xN=value]. Each logs the registers when the game reaches that "
+                        + "instruction (only when xN has that value, if given). Empty: none. Slower while on. Takes effect on "
+                        + "the next start.", "每行一个：main+偏移 [次数] [xN=值]。游戏执行到该指令时记录寄存器（若给出条件，仅当 xN 等于该值时）。留空则关闭。开启时会变慢。下次启动生效。"),
+                () -> {
+                    String text = "";
+                    File f = folder == null ? null : new File(folder, "sondas");
+                    try {
+                        if (f != null && f.isFile()) text = new String(Files.readAllBytes(f.toPath()));
+                    } catch (IOException ignored) {
+                    }
+                    new TextPrompt(activity, chinese).show(tr("Code probes", "代码探针"), "main+0x525ee4 5 x23=0", text, "", 0,
+                            1 << 14, false, true, edited -> {
+                                if (edited == null || f == null) return;
+                                try {
+                                    if (edited.trim().isEmpty()) f.delete();
+                                    else Files.write(f.toPath(), (edited.trim() + "\n").getBytes());
+                                } catch (IOException ignored) {
+                                }
+                                build();
+                            });
+                });
         flag(tr("Verbose log", "详细日志"),
                 tr("log.txt line by line (read it while the game runs, and nothing is lost if it crashes) with more "
                         + "detail and a stack dump every 15 s. Slower: for bug reports. Takes effect on the next start.",
