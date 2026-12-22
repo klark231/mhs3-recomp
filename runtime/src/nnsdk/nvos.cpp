@@ -118,4 +118,16 @@ void NvOsMutexDestroy(pthread_mutex_t* m) {
     delete m;
 }
 
+// The memory side of NvOs, as NVIDIA's NGX (DLSS) library in MH Stories 3's subsdk1 imports it. AllocAlign is
+// (alignment, size): its aligned operator new swaps its (size, alignment) before the call (subsdk1+0x7a00).
+void* NvOsAlloc(size_t size) { return malloc(size ? size : 1); }
+void* NvOsAllocAlign(size_t align, size_t size) {
+    if (!align || (align & (align - 1)) || align > (1u << 20)) align = 16;  // (not a power of two: plain alignment)
+    if (align < sizeof(void*)) align = sizeof(void*);
+    return aligned_alloc(align, (size + align - 1) & ~(align - 1));
+}
+void NvOsFree(void* p) { free(p); }
+// Registers the library with NVIDIA's host layer on the console (for its debug tools): nothing to do here.
+void NvOsHosRegisterLibrary(const char*, uint32_t, const void*) {}
+
 }  // extern "C"

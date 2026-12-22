@@ -35,14 +35,12 @@ void on_thread_start() {
 namespace nnsdk {
 void start_cheats();  // cheats.cpp
 void start_game_speed();  // game_speed.cpp
-void start_ue_cvars();    // ue_cvars.cpp
 }
 
 extern "C" void nnsdk_attach(const NnsdkHost* host) {
     g_host = *host;
     nnsdk::start_cheats();
     nnsdk::start_game_speed();
-    nnsdk::start_ue_cvars();
 }
 
 // Destructores de los thread_local del juego (Unreal Engine registra los suyos en más de mil sitios). Corren en orden

@@ -204,9 +204,19 @@ void load_subsdks(const std::string& exefs) {
             delete mod;
             continue;
         }
-        bool replaced = false;
-        for (const ElfSym& sym : mod->symbols)
+        bool replaced = false, ngx = false;
+        for (const ElfSym& sym : mod->symbols) {
             if (sym.defined() && sym.name.rfind("_ZN5movie", 0) == 0) replaced = true;
+            if (sym.defined() && sym.name == "NVSDK_NGX_VULKAN_Init") ngx = true;
+        }
+        // NVIDIA NGX (DLSS through Vulkan: MH Stories 3's subsdk1): its API comes from the runtime (nnsdk/ngx.cpp),
+        // which says DLSS isn't available. <data>/load_ngx: load it anyway.
+        if (ngx && access((std::string(getenv("NIER_DATA") ? getenv("NIER_DATA") : ".") + "/load_ngx").c_str(), F_OK) != 0) {
+            printf("[subsdk] %s es NVIDIA NGX (DLSS): no se carga, el runtime responde que no hay DLSS\n", mod->name.c_str());
+            munmap(mod->patch_area, Module::kPatchAreaSize + mod->size);
+            delete mod;
+            continue;
+        }
         if (replaced) {
             printf("[subsdk] %s es la biblioteca multimedia del SDK: la da el runtime\n", mod->name.c_str());
             munmap(mod->patch_area, Module::kPatchAreaSize + mod->size);

@@ -11,8 +11,8 @@
 ## Where the pieces come from
 
 1. **Persona 3 Reload port** (this repository's start): loader, NN SDK, NVN2 executor, Switch 2 shader translation,
-   app, CI. Its Unreal-only parts stay out of the way: `ue_cvars.cpp` writes nothing into another build of main, and
-   the menu's Unreal quality section is hidden (`Game.UNREAL = false`).
+   app, CI. Its Unreal-only parts are removed (the Unreal quality settings and `ue_cvars.cpp`). subsdk1 is NVIDIA
+   NGX (DLSS through Vulkan): not loaded, `nnsdk/ngx.cpp` answers that DLSS isn't available.
 2. **Monster Hunter Rise port** (klark231/mhrise-recomp), to bring over as the game needs them: RE Engine pak
    reading and mod paks (KPKA), loose PC natives, the REFramework-style Lua runtime, the MH Rise renderer fixes.
 

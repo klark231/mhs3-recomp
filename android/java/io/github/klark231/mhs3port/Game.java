@@ -21,8 +21,6 @@ final class Game {
     // Files the ExeFS folder must contain besides main and main.npdm (the game's own libraries, loaded as they are):
     // subsdk0 and subsdk1 (one of them carries NVIDIA's DLSS shaders, dlss.nss).
     static final String[] EXEFS_EXTRA = {"subsdk0", "subsdk1"};
-    // Unreal Engine settings in the menu (ue_cvars.cpp, Persona 3 Reload only): off, this is an RE Engine game.
-    static final boolean UNREAL = false;
 
     private Game() {}
 }

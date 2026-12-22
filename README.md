@@ -17,7 +17,8 @@ Monster Hunter Rise port ([klark231/mhrise-recomp](https://github.com/klark231/m
 ## Status
 
 **Version 0.0 — not playable.** The runtime is Persona 3 Reload's with the game identity changed (program ID
-`0400D1E0237CC000`, main build `A95373DF`). Still to come: the imports this game's modules need, the RE Engine side
+`0400D1E0237CC000`, main build `A95373DF`); its Unreal-only settings are removed, and DLSS (NVIDIA NGX,
+subsdk1) is answered as unavailable. Still to come: the imports this game's modules need, the RE Engine side
 (pak loading, mods, REFramework Lua from the MH Rise port) and whatever its renderer asks of NVN2.
 
 ## What you need

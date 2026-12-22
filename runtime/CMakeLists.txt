@@ -33,6 +33,7 @@ add_library(nnsdk SHARED
   src/nnsdk/fs.cpp
   src/nnsdk/fontll.cpp
   src/nnsdk/nvos.cpp
+  src/nnsdk/ngx.cpp
   src/nnsdk/hid.cpp
   src/nnsdk/libc.cpp
   src/nnsdk/mem.cpp
@@ -80,7 +81,6 @@ add_library(nnsdk SHARED
   src/nnsdk/bcat.cpp
   src/nnsdk/cheats.cpp
   src/nnsdk/game_speed.cpp
-  src/nnsdk/ue_cvars.cpp
   src/nnsdk/crypto.cpp
   src/nnsdk/cxx_ios.cpp
   src/nnsdk/ec.cpp

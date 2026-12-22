@@ -237,8 +237,8 @@ final class SettingsMenu {
 
     private void buildMultiplayer() {
         note(tr("Local Play (local wireless co-op and versus) over the internet: a room you create in the game's local play is "
-                + "listed on the hub servers below, and searching shows the ones there. Only Persona 3 Reload players are "
-                + "listed (not MH Rise's or MHGU's). No port forwarding needed.", "通过互联网使用「本地通信」（本地合作与对战）：在游戏中创建的房间会发布到下列服务器，搜索时显示服务器上的房间。只显示《物语2》的玩家（不含《崛起》与 MHGU），无需端口转发。"));
+                + "listed on the hub servers below, and searching shows the ones there. Only Monster Hunter Stories 3 players are "
+                + "listed (not MH Rise's or MHGU's). No port forwarding needed.", "通过互联网使用「本地通信」（本地合作与对战）：在游戏中创建的房间会发布到下列服务器，搜索时显示服务器上的房间。只显示《物语3》的玩家（不含《崛起》与 MHGU），无需端口转发。"));
         header(tr("Matchmaking", "匹配"));
         List<String> key = lines("hub_key");
         row(tr("Matchmaking key", "匹配密钥"), key.isEmpty() ? tr("None", "无") : "••••",
@@ -486,59 +486,6 @@ final class SettingsMenu {
     }
 
     private void buildGraphics() {
-        if (Game.UNREAL) {  // Unreal Engine settings (ue_cvars.cpp): not for an RE Engine game
-        header(tr("Game quality", "游戏画质"));
-        final String[] levels = {null, "1", "2", "3"};
-        choice(tr("Unreal quality", "虚幻画质预设"),
-                tr("Lowers the game's own Unreal Engine settings, so it draws less instead of the port shrinking what it "
-                        + "draws. Balanced: 75 % resolution, shorter shadows, no ambient occlusion, depth of field or motion "
-                        + "blur. Performance: 65 %, one shadow band, no reflections, lighter bloom and view distance. Extreme: "
-                        + "50 %, no shadows, fog, reflections or post effects, few GPU particles. Applies within a second.",
-                        "降低游戏自身的虚幻引擎设置，让游戏少画内容，而不是由移植层缩小画面。均衡：75% 分辨率，阴影缩短，关闭环境光遮蔽、景深与动态模糊。"
-                        + "性能：65%，仅一段阴影，关闭反射，减弱泛光与视距。极限：50%，关闭阴影、雾、反射与后期效果，大幅减少 GPU 粒子。约一秒内生效。"),
-                new String[] {tr("Game's own", "游戏默认"), tr("Balanced", "均衡"), tr("Performance", "性能"), tr("Extreme", "极限")},
-                () -> {
-                    String v = ini.get("ue_calidad");
-                    for (int i = 1; i < levels.length; i++)
-                        if (levels[i].equals(v == null ? null : v.trim())) return i;
-                    return 0;
-                }, v -> ini.set("ue_calidad", levels[v]));
-        final int[] percents = {0, 100, 90, 80, 75, 67, 60, 50, 40, 33};
-        choice(tr("Render resolution", "渲染分辨率"),
-                tr("The 3D scene's size inside the game (lighting and post-processing included), upscaled once at the "
-                        + "end. The game's own setting changes it with the GPU load (dynamic resolution, often 65 % on a "
-                        + "phone); any value here fixes it. Over the preset's. Applies within a second.",
-                        "游戏内 3D 场景的渲染尺寸（含光照与后期），最后统一放大。游戏默认会随 GPU 负载动态调整（手机上常为 65%）；"
-                        + "选择任一数值即固定。优先于预设。约一秒内生效。"),
-                new String[] {tr("Preset's / game's", "按预设/游戏"), "100 %", "90 %", "80 %", "75 %", "67 %", "60 %", "50 %",
-                        "40 %", "33 %"},
-                () -> {
-                    String v = ini.get("ue_resolucion");
-                    try {
-                        int p = Integer.parseInt(v == null ? "" : v.trim());
-                        for (int i = 1; i < percents.length; i++)
-                            if (percents[i] == p) return i;
-                    } catch (NumberFormatException e) {
-                    }
-                    return 0;
-                }, v -> ini.set("ue_resolucion", v == 0 ? null : Integer.toString(percents[v])));
-        final String[] outputs = {null, "100", "83", "67", "50"};
-        choice(tr("Output resolution", "输出分辨率"),
-                tr("The size of the picture after the 3D scene is upscaled, before the menus and text are drawn on it "
-                        + "(r.SecondaryScreenPercentage): the anti-aliasing and the last post-processing passes run at "
-                        + "this size, and the menus stay sharp at 1080p. Lower is lighter on the GPU but softer. Applies "
-                        + "within a second.",
-                        "3D 场景放大后、绘制菜单和文字之前的画面尺寸（r.SecondaryScreenPercentage）：抗锯齿和最后的后期处理以此尺寸运行，"
-                        + "菜单和文字仍保持 1080p 清晰。越低 GPU 负担越轻，但画面越柔和。约一秒内生效。"),
-                new String[] {tr("Preset's / game's", "按预设/游戏"), "1080p", "900p", "720p", "540p"},
-                () -> {
-                    String v = ini.get("ue_salida");
-                    for (int i = 1; i < outputs.length; i++)
-                        if (outputs[i].equals(v == null ? null : v.trim())) return i;
-                    return 0;
-                }, v -> ini.set("ue_salida", outputs[v]));
-        }
-
         header(tr("Shadows", "阴影"));
         flag(tr("Shadows", "阴影"),
                 tr("All of them: characters, Aragami and scenery. Off, the shadow maps aren't drawn: less work for a weak "
