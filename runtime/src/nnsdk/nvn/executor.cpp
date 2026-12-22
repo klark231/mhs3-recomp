@@ -6734,6 +6734,13 @@ void Executor::apply(const Command& c) {
                 if (v.wait)
                     wait_event(v);
                 else
+                    note_event_signaler(v.value);  // (a signal that has actually run, not just been recorded)
+                    {
+                        static int logged = 0;
+                        if (nvn::first_times(logged, 16))
+                            NVN_LOG("SignalEvent en %p: %s %u (valía %u)\n", static_cast<const void*>(v.value),
+                                    v.mode == 1 ? "suma" : "escribe", v.v, __atomic_load_n(v.value, __ATOMIC_ACQUIRE));
+                    }
                     signal_event_value(v.value, v.mode, v.v);  // como ReportValue: en orden, al reproducir
             } else if constexpr (std::is_same_v<T, cmd::SampleMask>) {
                 st_.sample_mask = v.mask;
@@ -11315,8 +11322,8 @@ void Executor::wait_event(const cmd::Event& e) {
     while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(50));
     static int logged = 0;
     if (!ready() && nvn::first_times(logged, 8))
-        NVN_LOG("WaitEvent: el evento sigue en %u (espera %s %u) tras 100 ms: se sigue\n", __atomic_load_n(e.value, __ATOMIC_ACQUIRE),
-                e.mode == 1 ? ">=" : "==", e.v);
+        NVN_LOG("WaitEvent: el evento en %p sigue en %u (espera %s %u) tras 100 ms: se sigue\n", static_cast<const void*>(e.value),
+                __atomic_load_n(e.value, __ATOMIC_ACQUIRE), e.mode == 1 ? ">=" : "==", e.v);
 }
 
 // WriteTexels ya dejó los texels en la memoria de la textura. Si la imagen no la ha escrito la GPU, basta con subirla

@@ -490,8 +490,8 @@ void sync_signal_at(void* sync, uint64_t submit);
 // (NVNeventSignalMode: WRITE 0 lo escribe, ADD 1 lo suma), de la CPU o de la cola al reproducir SignalEvent.
 uint32_t* event_value(const void* event);
 void signal_event_value(uint32_t* value, int mode, uint32_t v);
-// Whether anything has ever been set up to signal this event value: a SignalEvent recorded in a command buffer or an
-// nvnEventSignal from the CPU (queue.cpp). A queue wait on one nothing signals would only run out its time limit.
+// Whether anything has ever signalled this event value: a SignalEvent the executor has replayed or an nvnEventSignal from
+// the CPU (queue.cpp). A queue wait on one never signalled would only run out its time limit.
 void note_event_signaler(const uint32_t* value);
 bool event_has_signaler(const uint32_t* value);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);

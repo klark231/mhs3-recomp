@@ -1003,10 +1003,7 @@ void nvnCommandBufferWaitSync(void*, const void*) {}
 // reproducción hasta que el valor cumple la condición (lo cambia la CPU con nvnEventSignal o una señal anterior).
 void nvnCommandBufferSignalEvent(void* cmd, const void* event, int mode, int /*location*/, int /*flags*/, uint32_t value) {
     uint32_t* p = nvn::event_value(event);
-    if (p) {
-        nvn::note_event_signaler(p);
-        record(cmd, cmd::Event{p, mode, value, false});
-    }
+    if (p) record(cmd, cmd::Event{p, mode, value, false});
 }
 void nvnCommandBufferWaitEvent(void* cmd, const void* event, int mode, uint32_t value) {
     uint32_t* p = nvn::event_value(event);
