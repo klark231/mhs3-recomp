@@ -25,6 +25,7 @@
 #include <unordered_map>
 
 #include "nnsdk/runtime.h"
+#include "nnsdk/nvn/flags.h"
 
 namespace nn::mem {
 
@@ -102,12 +103,19 @@ namespace {
 // (nnsdk::watch) y los glifos nuevos no llegaban a la GPU. Reparto simple por páginas: primer hueco que quepa, huecos
 // vecinos fusionados al liberar, y lo liberado se devuelve al sistema (MADV_REMOVE sobre el memfd).
 constexpr size_t kBigBlock = 1 << 20, kRegionPage = 4096;
+// Small blocks: classes of 32 B << k, up to 512 KB (k = 0..14).
+constexpr size_t kSmallClasses = 15, kSmallMin = 32, kChunk = 1 << 20;
 struct Region {
     uintptr_t base = 0;
     size_t size = 0;
     std::mutex m;
     std::map<uintptr_t, size_t> free_ranges;     // inicio -> bytes
     std::unordered_map<uintptr_t, size_t> used;  // inicio -> bytes
+    // Small blocks in the region too (see small_allocate): 1 MB chunks carved into power-of-two size classes.
+    std::mutex small_m;
+    std::vector<uintptr_t> free_lists[kSmallClasses];  // per class, free blocks (raw starts)
+    uintptr_t top = 0, end = 0;                        // the chunk being carved
+    std::unordered_map<uintptr_t, bool> chunks;        // chunk bases (1 MB aligned) holding small blocks
 };
 std::mutex g_big_m;
 std::unordered_map<const void*, std::unique_ptr<Region>> g_big;  // por allocator
@@ -184,6 +192,90 @@ bool region_free(Region& r, void* p) {
     r.free_ranges[start] = size;
     return true;
 }
+// Small blocks inside the region. Monster Hunter Stories 3 (RE Engine, Switch 2) sends a pointer to its
+// StandardAllocator only if it is inside the region it gave it (free at main+0x14eb3d0 checks the range); anything else
+// goes to RE Engine's own allocator, which reads a 4 MB segment header and crashes on a bionic pointer. So every block
+// comes from the region: 1 MB chunks (region_allocate) carved into power-of-two classes, each block a 16-byte header
+// {magic, class, offset back to the block's start} right before what the game gets. Freed blocks go to their class's
+// list. <data>/malloc_bionic (at start): small blocks from bionic's malloc, as before.
+constexpr uint32_t kSmallMagic = 0x534d4c42;  // "SMLB"
+struct SmallHeader {
+    uint32_t magic, cls;
+    uint64_t back;  // user pointer - raw block start
+};
+bool small_in_region() {
+    static const bool off = NVN_FLAG("malloc_bionic");
+    return !off;
+}
+int small_class(size_t need) {
+    size_t c = kSmallMin;
+    for (int k = 0; k < static_cast<int>(kSmallClasses); k++, c <<= 1)
+        if (need <= c) return k;
+    return -1;
+}
+void* small_allocate(Region& r, size_t size, size_t alignment) {
+    if (alignment < 16) alignment = 16;
+    const size_t need = size + sizeof(SmallHeader) + (alignment > 16 ? alignment : 0);
+    const int cls = small_class(need);
+    if (cls < 0) return nullptr;
+    const size_t bytes = kSmallMin << cls;
+    uintptr_t raw = 0;
+    {
+        std::lock_guard lock(r.small_m);
+        auto& list = r.free_lists[cls];
+        if (!list.empty()) {
+            raw = list.back();
+            list.pop_back();
+        } else if (r.top + bytes <= r.end) {
+            raw = r.top;
+            r.top += bytes;
+        }
+    }
+    if (!raw) {
+        void* chunk = region_allocate(r, kChunk, kChunk);
+        if (!chunk) return nullptr;
+        std::lock_guard lock(r.small_m);
+        r.chunks[reinterpret_cast<uintptr_t>(chunk)] = true;
+        // (what was left of the old chunk goes to the lists of the classes it fits)
+        for (int k = static_cast<int>(kSmallClasses) - 1; k >= 0; k--)
+            while (r.top + (kSmallMin << k) <= r.end) {
+                r.free_lists[k].push_back(r.top);
+                r.top += kSmallMin << k;
+            }
+        r.top = reinterpret_cast<uintptr_t>(chunk);
+        r.end = r.top + kChunk;
+        raw = r.top;
+        r.top += bytes;
+    }
+    const uintptr_t user = (raw + sizeof(SmallHeader) + alignment - 1) & ~(alignment - 1);
+    auto* h = reinterpret_cast<SmallHeader*>(user - sizeof(SmallHeader));
+    h->magic = kSmallMagic, h->cls = static_cast<uint32_t>(cls), h->back = user - raw;
+    return reinterpret_cast<void*>(user);
+}
+// A small block of the region: its header, or null.
+SmallHeader* small_header(Region& r, const void* p) {
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    {
+        std::lock_guard lock(r.small_m);
+        if (!r.chunks.count(a & ~uintptr_t{kChunk - 1})) return nullptr;
+    }
+    auto* h = reinterpret_cast<SmallHeader*>(a - sizeof(SmallHeader));
+    return h->magic == kSmallMagic && h->cls < kSmallClasses ? h : nullptr;
+}
+size_t small_size_of(const SmallHeader* h) { return (kSmallMin << h->cls) - h->back; }
+void small_free(Region& r, void* p, SmallHeader* h) {
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(p) - h->back;
+    const uint32_t cls = h->cls;
+    h->magic = 0;
+    std::lock_guard lock(r.small_m);
+    r.free_lists[cls].push_back(raw);
+}
+// A block's size, small or big (0: not one of the region's).
+size_t block_size(Region& r, const void* p) {
+    if (SmallHeader* h = small_header(r, p)) return small_size_of(h);
+    return region_size_of(r, p);
+}
+
 // La cuenta de account() para un bloque de la región (delta: bytes que suma o resta).
 void big_account(int64_t delta, size_t asked, const void* lr) {
     const int64_t now = g_used.fetch_add(delta) + delta;
@@ -224,6 +316,16 @@ void* StandardAllocator::Allocate(size_t size, size_t alignment) {
                 big_account(static_cast<int64_t>(region_size_of(*r, big)), size, __builtin_return_address(0));
                 return big;
             }
+    if (size < kBigBlock && small_in_region())
+        if (Region* r = region_of_allocator(this)) {
+            if (void* small = small_allocate(*r, size, alignment)) {
+                big_account(static_cast<int64_t>(small_size_of(small_header(*r, small))), size,
+                            __builtin_return_address(0));
+                return small;
+            }
+            static std::atomic<int> full{0};
+            if (full.fetch_add(1) < 4) printf("[mem] región del StandardAllocator llena: %zu bytes a bionic\n", size);
+        }
     if (posix_memalign(&p, alignment, size ? size : 1) != 0) return nullptr;
     account(p, 0, size, __builtin_return_address(0));
     return p;
@@ -235,13 +337,13 @@ void* StandardAllocator::Reallocate(void* p, size_t size) {
     if (static_cast<ptrdiff_t>(size) < 0) return nullptr;
     if (!p) return Allocate(size, 16);
     if (Region* r = region_of_pointer(p)) {  // bloque de la región: uno nuevo (donde toque por tamaño) y se copia
-        const size_t had = region_size_of(*r, p);
+        const size_t had = block_size(*r, p);
         if (!had) return nullptr;
         if (size == 0) {
             Free(p);
             return nullptr;
         }
-        if (size <= had && size >= kBigBlock) return p;
+        if (size <= had && (size >= kBigBlock || size * 2 > had)) return p;
         void* q = Allocate(size, 16);
         if (!q) return nullptr;
         memcpy(q, p, std::min(had, size));
@@ -262,6 +364,11 @@ void* StandardAllocator::Reallocate(void* p, size_t size) {
 void StandardAllocator::Free(void* p) {
     if (!p) return;
     if (Region* r = region_of_pointer(p)) {
+        if (SmallHeader* h = small_header(*r, p)) {
+            big_account(-static_cast<int64_t>(small_size_of(h)), 0, nullptr);
+            small_free(*r, p, h);
+            return;
+        }
         const size_t had = region_size_of(*r, p);
         if (region_free(*r, p)) big_account(-static_cast<int64_t>(had), 0, nullptr);
         return;
@@ -271,7 +378,7 @@ void StandardAllocator::Free(void* p) {
 }
 size_t StandardAllocator::GetSizeOf(const void* p) const {
     if (!p) return 0;
-    if (Region* r = region_of_pointer(p)) return region_size_of(*r, p);
+    if (Region* r = region_of_pointer(p)) return block_size(*r, p);
     return malloc_usable_size(p);
 }
 size_t StandardAllocator::GetTotalFreeSize() const {
