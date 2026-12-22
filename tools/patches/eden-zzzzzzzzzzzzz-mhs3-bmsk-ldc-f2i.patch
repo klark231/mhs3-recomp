@@ -1,0 +1,60 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -1249,6 +1249,19 @@
+                  (u64{uniform_register(amount)} << 20) | (u64{wrap} << 39) | (u64{arithmetic} << 48));
+             break;
+         }
++        case 0x21b: { // BMSK Rd, Rpos, Rwidth: ((1 << width) - 1) << pos; clamp (32 and up: all ones / zero) or wrap
++            // (bit 75: both modulo 32). Maxwell has no BMSK: ~(~0 << width) << pos with SHL, which gives 0 for a shift
++            // of 32 or more unless .W. MH Stories 3's compute shaders build masks with it.
++            const u32 pos = insn.Bits(24, 8), width = insn.Bits(32, 8);
++            const bool wrap = insn.Bits(75, 1);
++            if (insn.words[1] & ~0xffU || (insn.words[2] & ~0x800U) || dest >= reserved_register)
++                return fail(index, "native bit mask mode");
++            mov_imm(251, 0xffffffffU);
++            emit(0x5c48000000000000ULL | predicate | 251 | (u64{251} << 8) | (u64{width} << 20) | (u64{wrap} << 39));
++            emit(0x0440000000000000ULL | predicate | 251 | (u64{251} << 8) | (u64{0xffffffffULL} << 20));
++            emit(base(0x5c48000000000000ULL) | (u64{251} << 8) | (u64{pos} << 20) | (u64{wrap} << 39));
++            break;
++        }
+         case 0x882: { // UMOV immediate.
+             if (dest >= 63 || insn.words[2]) return fail(index, "native uniform immediate move mode");
+             mov_imm(uniform_register(static_cast<u32>(dest)), insn.words[1]);
+@@ -1264,9 +1277,11 @@
+         case 0xab9: case 0xabb: { // ULDC U32/U64, direct or indexed.
+             const u32 uniform_dest = insn.Bits(16, 8), index_reg = insn.Bits(24, 8);
+             const u32 width = insn.Bits(73, 3);
+-            if (uniform_dest >= 63 || (width != 4 && width != 5) ||
++            // Widths as Maxwell's LDC: U8 0, S8 1, U16 2, S16 3, 32 4, 64 5 (MH Stories 3 reads U16 constants).
++            const u32 natural = width <= 1 ? 1U : width <= 3 ? 2U : 4U;
++            if (uniform_dest >= 63 || width > 5 ||
+                 (width == 5 && ((uniform_dest & 1) || uniform_dest >= 62)) ||
+-                insn.Bits(38, 16) % 4 || insn.Bits(62, 2) ||
++                insn.Bits(38, 16) % natural || insn.Bits(62, 2) ||
+                 (insn.words[2] & ~0xe00U) != (opcode == 0xab9 ? 0U : 0x08000000U) ||
+                 (opcode == 0xabb && index_reg >= 63))
+                 return fail(index, "native uniform constant load mode");
+@@ -1927,13 +1942,22 @@
+             // = 0 or 1).
+             const bool byte = (control & ~0x100U) == 0x0021e000;
+             const bool short_word = (control & ~0x100U) == 0x0021e800;
+-            if ((!half && !small && !word && !byte && !short_word) || (opcode != 0xb05 && (insn.words[1] & 0xffffff00U))) {
++            // Register source with |x| or -x (bits 62 and 63, MH Stories 3): applied by an FADD into R252 first.
++            const bool source_modifiers = opcode == 0x305 && !half && !(insn.words[1] & 0x3fffff00U) && (insn.words[1] >> 30);
++            if ((!half && !small && !word && !byte && !short_word) ||
++                (opcode != 0xb05 && !source_modifiers && (insn.words[1] & 0xffffff00U))) {
+                 return fail(index, "native float-to-integer conversion mode");
+             }
+             const bool is_signed = insn.Bits(72, 1);
+             u32 source = opcode == 0xb05 ? materialize(2, 0, 252, insn.Bits(62, 1) != 0 && !LowerGroupDisabled("audit_f2i"), insn.Bits(63, 1) != 0 && !LowerGroupDisabled("audit_f2i"))
+                        : opcode == 0xd05 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
+             if (source == ~0U) return fail(index, "native uniform conversion source");
++            if (source_modifiers) {
++                // FADD R252 = mod(source) + RZ: abs_a bit 46, neg_a bit 48.
++                emit(0x5c58000000000000ULL | predicate | 252 | (u64{source} << 8) | (u64{255} << 20) |
++                     (u64{insn.Bits(62, 1)} << 46) | (u64{insn.Bits(63, 1)} << 48));
++                source = 252;
++            }
+             if (half) {
+                 extract_half({source, 2, false, false}, 0, 252);
+                 source = 252;
