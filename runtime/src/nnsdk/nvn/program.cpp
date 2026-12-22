@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2297,8 +2298,40 @@ void nvnProgramSetSampleShading(void* program, int mode) {
     if (nvn::Program* p = g_programs.get(program)) p->sample_shading = mode;
 }
 
+// NVN2's program builder (Monster Hunter Stories 3): SetDevice, SetDefaults, SetShaders, then
+// nvnProgramInitializeFromBuilder does nvnProgramInitialize + nvnProgramSetShaders in one. The builder is the game's
+// memory. The game itself writes the stage count at +0x28 and the NVNshaderData array at +0x30 when it skips
+// SetShaders (main+0x317070), so those are the SDK's places; the device goes at +0x0, which only these read.
+// SetDefaults keeps the device (SetDevice comes first in the game, main+0x317050).
+struct ProgramBuilder {
+    void* device;        // +0x00
+    uint8_t pad[0x20];
+    int32_t count;       // +0x28
+    int32_t pad2;
+    const ShaderData* stages;  // +0x30
+};
+static_assert(offsetof(ProgramBuilder, count) == 0x28 && offsetof(ProgramBuilder, stages) == 0x30);
+void nvnProgramBuilderSetDevice(ProgramBuilder* b, void* device) { b->device = device; }
+void nvnProgramBuilderSetDefaults(ProgramBuilder* b) {
+    b->count = 0;
+    b->stages = nullptr;
+}
+void nvnProgramBuilderSetShaders(ProgramBuilder* b, int count, const ShaderData* stages) {
+    b->count = count;
+    b->stages = stages;
+}
+nvn::Boolean nvnProgramInitializeFromBuilder(void* program, const ProgramBuilder* b) {
+    if (!nvnProgramInitialize(program, b ? b->device : nullptr)) return 0;
+    if (!b || b->count <= 0 || !b->stages) return 1;
+    return set_shaders(program, b->count, b->stages, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+}
+
 }  // extern "C"
 
+NVN_PROC(nvnProgramBuilderSetDevice);
+NVN_PROC(nvnProgramBuilderSetDefaults);
+NVN_PROC(nvnProgramBuilderSetShaders);
+NVN_PROC(nvnProgramInitializeFromBuilder);
 NVN_PROC(nvnProgramInitialize);
 NVN_PROC(nvnProgramFinalize);
 NVN_PROC(nvnProgramSetDebugLabel);

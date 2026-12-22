@@ -1059,6 +1059,27 @@ void nvnCommandBufferReportCounter(void* cmd, int type, uint64_t address) {
 
 }  // extern "C"
 
+// NVN2 push constants (Monster Hunter Stories 3): (command buffer, which, offset, size, data); the game passes 5 for
+// graphics (main+0x2f061c) and 0 or 1 for compute (main+0x2ebbc0). Where the shaders read them from (which constant
+// bank) isn't known yet, so they aren't applied: logged with their first words, to find that out from a report.
+extern "C" void nvnCommandBufferPushGraphicsConstants(void*, uint32_t which, uint32_t offset, uint32_t size, const void* data) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 12 && data && size >= 4) {
+        const auto* w = static_cast<const uint32_t*>(data);
+        NVN_LOG("push constants (gráficos): %u, +%u, %u bytes: %08x %08x %08x %08x (sin aplicar)\n", which, offset, size,
+                w[0], size >= 8 ? w[1] : 0, size >= 12 ? w[2] : 0, size >= 16 ? w[3] : 0);
+    }
+}
+extern "C" void nvnCommandBufferPushComputeConstants(void*, uint32_t which, uint32_t offset, uint32_t size, const void* data) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 12 && data && size >= 4) {
+        const auto* w = static_cast<const uint32_t*>(data);
+        NVN_LOG("push constants (compute): %u, +%u, %u bytes: %08x %08x %08x %08x (sin aplicar)\n", which, offset, size,
+                w[0], size >= 8 ? w[1] : 0, size >= 12 ? w[2] : 0, size >= 16 ? w[3] : 0);
+    }
+}
+NVN_PROC(nvnCommandBufferPushGraphicsConstants);
+NVN_PROC(nvnCommandBufferPushComputeConstants);
 NVN_PROC(nvnCommandBufferInitialize);
 NVN_PROC(nvnCommandBufferFinalize);
 NVN_PROC(nvnCommandBufferAddCommandMemory);
