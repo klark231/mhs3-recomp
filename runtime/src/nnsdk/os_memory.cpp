@@ -40,6 +40,8 @@ bool alias_heap_pages(void* dst, const void* src, size_t size);
 
 namespace nn::os {
 
+bool alias_region_pages(void* dst, const void* src, size_t size);  // os.cpp: pages of a memfd address region
+
 // Layout del SDK 11.4 (DebugImplByHorizon::QueryMemoryInfo).
 struct MemoryInfo {
     size_t total_available_memory_size;  // svcGetInfo TotalNonSystemMemorySize
@@ -151,7 +153,8 @@ bool nnsdk::alias_heap_pages(void* dst, const void* src, size_t size) {
     static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t s = reinterpret_cast<uintptr_t>(src), d = reinterpret_cast<uintptr_t>(dst);
     std::lock_guard lock(g_m);
-    if (g_fd < 0 || !size || ((s | d | size) & (page - 1)) || s < g_base || s + size > g_base + total_memory()) return false;
+    if (s < g_base || s + size > g_base + total_memory()) return nn::os::alias_region_pages(dst, src, size);  // (os.cpp)
+    if (g_fd < 0 || !size || ((s | d | size) & (page - 1))) return false;
     if (mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(s - g_map)) == MAP_FAILED)
         return false;
     watch::virtual_mapped(d, size, s);

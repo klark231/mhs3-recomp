@@ -5,6 +5,7 @@
 // fibras en os_fiber.cpp y el heap de la aplicación en os_memory.cpp.
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
@@ -493,6 +494,10 @@ std::mutex g_regions_m;
 std::unordered_map<uintptr_t, size_t> g_regions;
 std::unordered_map<uintptr_t, size_t> g_regions_rw;  // las que se mapearon ya escribibles (AllocateAddressRegion)
 std::unordered_map<uintptr_t, std::pair<uintptr_t, size_t>> g_regions_map;  // región -> lo mapeado de verdad (munmap)
+// Regions backed by a memfd of their own (MAP_SHARED), so their pages can also be seen at another address: NVN2's
+// virtual memory pools map pieces of physical pools, and MH Stories 3 puts those physical pools in an address region,
+// not in the heap (nvn/memory.cpp, nnsdk::alias_heap_pages). Base -> fd. <data>/sin_memfd_regiones: anonymous memory.
+std::unordered_map<uintptr_t, int> g_region_fds;
 // Las de g_regions_rw, a la vista de nnsdk::copy_readable, que las mira sin g_regions_m (una vez por uniform buffer de cada
 // draw, desde NvnSubmit). Cada hueco: base 0 si está libre; end se escribe antes que base. Quien copia se apunta en
 // g_readable_readers antes de mirar los huecos, y quien retira una región pone su base a 0 y luego espera a que no quede
@@ -1992,14 +1997,29 @@ Result AllocateAddressRegion(uintptr_t* out, size_t size) {
         return Result{0x1003};
     }
     const uintptr_t base = (reinterpret_cast<uintptr_t>(p) + align - 1) & ~(align - 1);
+    int fd = -1;
+    static const bool no_memfd = NVN_FLAG("sin_memfd_regiones");
+    if (rw && !no_memfd) {
+        fd = memfd_create("nnsdk-region", MFD_CLOEXEC);
+        if (fd >= 0 && (ftruncate(fd, static_cast<off_t>(size)) != 0 ||
+                        mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) ==
+                            MAP_FAILED)) {
+            // (the anonymous mapping is still there where the shared one didn't go)
+            mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            close(fd);
+            fd = -1;
+        }
+    }
     std::lock_guard lock(g_regions_m);
+    if (fd >= 0) g_region_fds[base] = fd;
     g_regions[base] = size;
     g_regions_map[base] = {reinterpret_cast<uintptr_t>(p), mapped};
     if (rw) g_regions_rw[base] = size;
     if (rw) publish_readable(base, size);  // para copy_readable
     *out = base;
-    printf("[nnsdk] AllocateAddressRegion 0x%lx +%zu MB%s\n", base, size >> 20,
-           rw ? "" : " (PROT_NONE: se compromete con mprotect)");
+    printf("[nnsdk] AllocateAddressRegion 0x%lx +%zu MB%s%s\n", base, size >> 20,
+           rw ? "" : " (PROT_NONE: se compromete con mprotect)", fd >= 0 ? " (memfd)" : "");
     return ResultSuccess;
 }
 Result FreeAddressRegion(uintptr_t address) {
@@ -2009,6 +2029,10 @@ Result FreeAddressRegion(uintptr_t address) {
     const auto map = g_regions_map[address];
     unpublish_readable(address, it->second);  // antes de desmapear: que nadie esté copiando de ella (copy_readable)
     munmap(reinterpret_cast<void*>(map.first), map.second);
+    if (auto f = g_region_fds.find(address); f != g_region_fds.end()) {
+        close(f->second);
+        g_region_fds.erase(f);
+    }
     g_regions.erase(it);
     g_regions_map.erase(address);
     g_regions_rw.erase(address);
@@ -2094,6 +2118,18 @@ Result AllocateMemoryPages(uintptr_t address, size_t size) {
 Result FreeMemoryPages(uintptr_t address, size_t size) {
     g_va_freed_total.fetch_add(size, std::memory_order_relaxed);
     madvise(reinterpret_cast<void*>(address), size, MADV_DONTNEED);
+    {
+        // A memfd region: MADV_DONTNEED doesn't give shared pages back, a hole in the file does (and empties the aliases).
+        std::lock_guard lock(g_regions_m);
+        for (const auto& [base, fd] : g_region_fds) {
+            const size_t rsize = g_regions[base];
+            if (address >= base && address + size <= base + rsize) {
+                fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(address - base),
+                          static_cast<off_t>(size));
+                break;
+            }
+        }
+    }
     if (!region_rw(address)) mprotect(reinterpret_cast<void*>(address), size, PROT_NONE);
     size_t before = g_va_committed.load(std::memory_order_relaxed);
     while (!g_va_committed.compare_exchange_weak(before, before > size ? before - size : 0, std::memory_order_relaxed)) {}
@@ -2101,6 +2137,20 @@ Result FreeMemoryPages(uintptr_t address, size_t size) {
 }
 
 void GenerateRandomBytes(void* out, size_t size) { arc4random_buf(out, size); }
+
+// [dst, dst + size) sees the same pages as [src, src + size) of a memfd region (see g_region_fds). Page-aligned.
+bool alias_region_pages(void* dst, const void* src, size_t size) {
+    static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t s = reinterpret_cast<uintptr_t>(src), d = reinterpret_cast<uintptr_t>(dst);
+    if (!size || ((s | d | size) & (page - 1))) return false;
+    std::lock_guard lock(g_regions_m);
+    for (const auto& [base, fd] : g_region_fds) {
+        const size_t rsize = g_regions[base];
+        if (s < base || s + size > base + rsize) continue;
+        return mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s - base)) != MAP_FAILED;
+    }
+    return false;
+}
 
 }  // namespace nn::os
 
