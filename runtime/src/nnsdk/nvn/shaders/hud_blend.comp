@@ -1,0 +1,31 @@
+#version 450
+// The performance overlay's see-through background: the picture under the box (a copy of it in "under") gets the box
+// (as the CPU drew it) mixed in. The backdrop colour is blended by opacity percent; text pixels replace the picture.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) buffer Under { uint under[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Box { uint box[]; };
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint stride;    // pixels a row, in both buffers
+    uint backdrop;  // the box's background colour, packed as the swapchain stores it
+    uint opacity;   // 0-100
+} p;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= p.width || gl_GlobalInvocationID.y >= p.height) return;
+    uint i = gl_GlobalInvocationID.y * p.stride + gl_GlobalInvocationID.x;
+    uint s = box[i];
+    if (s != p.backdrop) {
+        under[i] = s;
+        return;
+    }
+    uint d = under[i];
+    uint keep = 100u - p.opacity;
+    uint r = (((d >> 0u) & 255u) * keep + ((s >> 0u) & 255u) * p.opacity) / 100u;
+    uint g = (((d >> 8u) & 255u) * keep + ((s >> 8u) & 255u) * p.opacity) / 100u;
+    uint b = (((d >> 16u) & 255u) * keep + ((s >> 16u) & 255u) * p.opacity) / 100u;
+    under[i] = (d & 0xff000000u) | (b << 16u) | (g << 8u) | r;
+}

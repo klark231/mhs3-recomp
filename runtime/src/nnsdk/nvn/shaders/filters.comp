@@ -1,0 +1,199 @@
+#version 450
+// Picture filters on a finished picture, before it's scaled to the screen (filters.cpp): the game's frames and frame
+// generation's alike, so the two look the same and the picture doesn't flicker between them.
+//
+// Built for a picture that moves: the game's anti-aliasing jitters every edge a little each frame, and anything that
+// pushes an edge past its neighbours (an unsharp mask's overshoot) turns that jitter into sparkle. So the sharpening is
+// contrast-adaptive and bounded by the 3x3 around it (AMD's CAS, MIT: it never goes past the local minimum and maximum),
+// local contrast works on luma with a soft limit, and the colour changes are smooth curves that leave black and white
+// where they are. Nothing depends on time: the dither is fixed per pixel.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Constants {
+    int effect;      // 1 to 9, in the order of the settings menu
+    float strength;  // 0 to 1
+    float width;     // the picture's size, in pixels
+    float height;
+} pc;
+
+vec2 g_texel;
+
+vec3 at(ivec2 p) {
+    return texelFetch(src, clamp(p, ivec2(0), ivec2(pc.width, pc.height) - 1), 0).rgb;
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Contrast-adaptive sharpening (AMD FidelityFX CAS): the cross's weight from how much headroom the 3x3 leaves, so flat
+// areas and strong edges get little, soft detail the most, and the result stays within the neighbours.
+vec3 cas(ivec2 p, float amount) {
+    vec3 a = at(p + ivec2(-1, -1)), b = at(p + ivec2(0, -1)), c = at(p + ivec2(1, -1));
+    vec3 d = at(p + ivec2(-1, 0)), e = at(p), f = at(p + ivec2(1, 0));
+    vec3 g = at(p + ivec2(-1, 1)), h = at(p + ivec2(0, 1)), i = at(p + ivec2(1, 1));
+    vec3 mn = min(min(min(d, e), min(f, b)), h);
+    vec3 mx = max(max(max(d, e), max(f, b)), h);
+    mn += min(mn, min(min(a, c), min(g, i)));
+    mx += max(mx, max(max(a, c), max(g, i)));
+    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 w = amp * -1.0 / mix(8.0, 5.0, clamp(amount, 0.0, 1.0));
+    vec3 r = ((b + d + f + h) * w + e) / (1.0 + 4.0 * w);
+    return clamp(r, 0.0, 1.0);
+}
+
+// Local contrast (clarity): luma against a wide blur, soft-limited so a strong edge can't ring
+vec3 clarity(vec2 uv, vec3 c, float amount) {
+    vec2 o = g_texel * 2.5;  // bilinear taps between texels: a wide blur from few reads
+    float blur = (luma(textureLod(src, uv + vec2(-o.x, -o.y), 0.0).rgb) + luma(textureLod(src, uv + vec2(o.x, -o.y), 0.0).rgb)
+                + luma(textureLod(src, uv + vec2(-o.x, o.y), 0.0).rgb) + luma(textureLod(src, uv + vec2(o.x, o.y), 0.0).rgb)) * 0.25;
+    float y = luma(c);
+    float d = y - blur;
+    d = d / (1.0 + abs(d) * 6.0);                 // soft limit
+    float mid = 1.0 - abs(y * 2.0 - 1.0);         // most in the midtones, little in shadows and highlights
+    float ny = clamp(y + d * amount * (0.4 + 0.6 * mid), 0.0, 1.0);
+    return clamp(c * (ny / max(y, 1e-4)), 0.0, 1.0);
+}
+
+// Vibrance: more saturation for muted colours, less for ones already strong (skin and the sky stay natural)
+vec3 vibrance(vec3 c, float amount) {
+    float y = luma(c);
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    return clamp(mix(vec3(y), c, 1.0 + amount * (1.0 - sat)), 0.0, 1.0);
+}
+
+vec3 saturation(vec3 c, float amount) {
+    return clamp(mix(vec3(luma(c)), c, amount), 0.0, 1.0);
+}
+
+// An S-curve that keeps 0 and 1 (and 0.5) where they are: more contrast without crushing black or clipping white
+vec3 contrast(vec3 c, float k) {
+    return clamp(c + k * c * (1.0 - c) * (2.0 * c - 1.0), 0.0, 1.0);
+}
+
+// Lifts what's dark, little in the mids, nothing at white
+vec3 lift(vec3 c, float k) {
+    vec3 s = (1.0 - c) * (1.0 - c);
+    return clamp(c + k * c * s * 1.5 + k * 0.012 * s, 0.0, 1.0);
+}
+
+// A filmic shoulder above a knee: highlights roll off instead of clipping
+vec3 shoulder(vec3 c, float k) {
+    const float knee = 0.6;
+    vec3 over = max(c - knee, 0.0);
+    vec3 soft = knee + over / (1.0 + over * k * 2.5);
+    return mix(c, soft * (1.0 + k * 0.08), step(knee, c));
+}
+
+// Warm (t > 0) or cool (t < 0), keeping each pixel's luma
+vec3 temperature(vec3 c, float t) {
+    vec3 r = c * vec3(1.0 + 0.07 * t, 1.0 + 0.01 * t, 1.0 - 0.08 * t);
+    float y = luma(c), ry = luma(r);
+    return clamp(r * (y / max(ry, 1e-4)), 0.0, 1.0);
+}
+
+// Shadows one way, highlights the other
+vec3 split_tone(vec3 c, vec3 shadows, vec3 highlights, float k) {
+    float y = luma(c);
+    return clamp(c + shadows * (1.0 - smoothstep(0.05, 0.5, y)) * k + highlights * smoothstep(0.5, 0.95, y) * k, 0.0, 1.0);
+}
+
+// Cartoon (this port's own): an edge-keeping blur, luma in soft bands, more colour, and ink on the edges. Soft band
+// steps and ink from a smoothstep, so an edge that jitters a little doesn't snap between bands or flash its line.
+vec3 cartoon(ivec2 p, float s) {
+    vec3 t[9];
+    float l[9];
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            int i = (y + 1) * 3 + (x + 1);
+            t[i] = at(p + ivec2(x, y));
+            l[i] = luma(t[i]);
+        }
+    float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]);
+    float gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
+    float edge = sqrt(gx * gx + gy * gy);
+    vec3 c = t[4];
+    float sharpness = mix(40.0, 14.0, s);
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    for (int i = 0; i < 9; i++) {
+        vec3 d = t[i] - c;
+        float w = exp(-dot(d, d) * sharpness);
+        sum += t[i] * w;
+        weights += w;
+    }
+    vec3 smoothed = sum / max(weights, 1e-4);
+    float y = luma(smoothed);
+    float bands = mix(7.0, 4.0, s);
+    float band = floor(y * bands);
+    float banded = (band + smoothstep(0.30, 0.70, y * bands - band)) / bands;
+    vec3 toon = clamp(smoothed * ((banded + 0.03) / (y + 0.03)), 0.0, 1.0);
+    toon = saturation(toon, mix(1.12, 1.38, s));
+    float ink = smoothstep(mix(0.30, 0.16, s), mix(0.58, 0.36, s), edge);
+    return clamp(toon * (1.0 - ink * mix(0.55, 0.92, s)), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+    g_texel = 1.0 / vec2(pc.width, pc.height);
+    vec2 uv = (vec2(p) + 0.5) * g_texel;
+    float s = clamp(pc.strength, 0.0, 1.0);
+    vec3 c;
+    switch (pc.effect) {
+        case 1:  // Balanced: a little of everything, for any scene
+            c = cas(p, 0.35 + 0.45 * s);
+            c = vibrance(c, 0.10 + 0.25 * s);
+            c = contrast(c, 0.10 + 0.25 * s);
+            break;
+        case 2:  // Sharpen: detail only, colours untouched
+            c = cas(p, 0.40 + 0.60 * s);
+            break;
+        case 3:  // Clarity: local contrast and some sharpening, for the game's soft look
+            c = cas(p, 0.30 + 0.40 * s);
+            c = clarity(uv, c, 0.6 + 1.6 * s);
+            c = vibrance(c, 0.05 + 0.10 * s);
+            break;
+        case 4:  // Vivid: strong, still natural colour
+            c = at(p);
+            c = vibrance(c, 0.25 + 0.55 * s);
+            c = contrast(c, 0.15 + 0.35 * s);
+            break;
+        case 5:  // Cinematic: highlights rolled off, cool shadows and warm highlights, a little less saturated
+            c = at(p);
+            c = shoulder(c, 0.4 + 0.6 * s);
+            c = contrast(c, 0.10 + 0.25 * s);
+            c = split_tone(c, vec3(-0.010, 0.004, 0.018), vec3(0.020, 0.008, -0.012), 0.6 + 0.8 * s);
+            c = saturation(c, 1.0 - 0.06 * s);
+            break;
+        case 6:  // Bright: shadows lifted to see into dark caves and night maps
+            c = lift(cas(p, 0.25 + 0.30 * s), 0.25 + 0.55 * s);
+            c = vibrance(c, 0.05 + 0.10 * s);
+            break;
+        case 7:  // Warm
+            c = at(p);
+            c = temperature(c, 0.4 + 0.6 * s);
+            c = vibrance(c, 0.05 + 0.10 * s);
+            break;
+        case 8:  // Cool
+            c = at(p);
+            c = temperature(c, -(0.4 + 0.6 * s));
+            c = vibrance(c, 0.05 + 0.10 * s);
+            break;
+        case 9:  // Cartoon
+            c = cartoon(p, s);
+            break;
+        default:
+            c = at(p);
+            break;
+    }
+    // A fixed dither below one step of 8 bits: the curves above don't leave bands in the sky. Fixed per pixel, so
+    // nothing changes from frame to frame.
+    float n = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715)))) - 0.5;
+    c = clamp(c + n / 255.0, 0.0, 1.0);
+    imageStore(dst, p, vec4(c, 1.0));
+}

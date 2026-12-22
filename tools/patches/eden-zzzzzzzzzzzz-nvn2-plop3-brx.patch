@@ -1,0 +1,382 @@
+diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+index 9717d9f..1a6a1c7 100644
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -1079,124 +1079,154 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code,
+             emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{0x7f} << 20));
+             break;
+         }
+-        case 0x81c: { // Observed predicate LUT constants and UP0-to-predicate copy.
+-            const u32 target = insn.Bits(81, 3);
+-            const u32 lut = insn.Bits(64, 3) | (insn.Bits(72, 5) << 3);
+-            if ((native_predicate != 7 && insn.Bits(67, 1)) || target == 7 || insn.Bits(84, 3) != 7 ||
+-                insn.Bits(16, 8) || insn.words[1])
+-                return fail(index, "native predicate LUT mode");
+-            if (!insn.Bits(67, 1) && (lut == 0xfe || lut == 0xa8 || lut == 0xef)) {
+-                emit(0x5090000000000000ULL | predicate | (u64{target} << 3) | 7 |
+-                     (u64{insn.Bits(87, 4) ^ (lut == 0xef ? 8U : 0U)} << 12) | (u64{1} << 24) |
+-                     (u64{insn.Bits(77, 4)} << 29) | (u64{insn.Bits(68, 4)} << 39) |
+-                     (u64{lut != 0xa8} << 45));
+-                break;
+-            }
+-            if (!insn.Bits(67, 1) && (lut == 0x80 || lut == 8 || lut == 0x20 || lut == 2)) {
+-                emit(0x5090000000000000ULL | predicate | (u64{target} << 3) | 7 |
+-                     (u64{insn.Bits(87, 4) ^ ((lut == 8 || lut == 2) ? 8U : 0U)} << 12) |
+-                     (u64{insn.Bits(77, 4) ^ ((lut == 0x20 || lut == 2) ? 8U : 0U)} << 29) |
+-                     (u64{insn.Bits(68, 4)} << 39));
+-                break;
+-            }
+-            if (insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && insn.Bits(77, 4) == 7 &&
+-                (lut == 0x80 || lut == 0x40) && native_predicate == 7 && target < 6 &&
+-                insn.Bits(87, 3) != 6) {
+-                save_predicate();
+-                emit(0x3828000000070000ULL | 250 | (u64{239} << 8) |
+-                     (u64{6 - insn.Bits(68, 4)} << 20));
+-                emit(0x3848000000070000ULL | 250 | (u64{250} << 8) | (u64{6} << 20));
+-                emit(0x38f0000000070000ULL | (u64{250} << 8) | (u64{0x40} << 20));
+-                emit(0x5090000000070000ULL | (u64{target} << 3) | 7 |
+-                     (u64{insn.Bits(87, 4)} << 12) | (u64{7} << 29) |
+-                     (u64{lut == 0x40 ? 14U : 6U} << 39));
+-                restore_predicate();
+-                break;
+-            }
+-            const bool bounded_plop3 = insn.Bits(77, 4) == 7 && insn.Bits(87, 4) == 7 &&
+-                ((insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && (lut == 0x80 || lut == 0x40)) ||
+-                 (!insn.Bits(67, 1) && insn.Bits(68, 4) == 7 && (lut == 0x80 || lut == 8)));
+-            if (!bounded_plop3) {
+-                // Any other three-input truth table over P0-P6/UP0-UP6: search PSETP's (x1 op1 x2) op2 x3.
+-                // Operand k is A (bits 87..90), B (77..80) or C (68..71); the uniform form reads UPs from
+-                // all three, PLOP3 reads a UP only from C (selected by bit 67).
+-                const u32 fields[3] = {insn.Bits(87, 4), insn.Bits(77, 4), insn.Bits(68, 4)};
+-                u32 reg[3], neg[3];
+-                bool is_uniform[3];
+-                for (u32 k = 0; k < 3; ++k) {
+-                    is_uniform[k] = (false || (k == 2 && insn.Bits(67, 1))) && (fields[k] & 7) != 7;
+-                    neg[k] = fields[k] >> 3;
+-                    reg[k] = is_uniform[k] ? 6 - (fields[k] & 7) : (fields[k] & 7);
++        case 0x81c: { // PLOP3.LUT; bit 67 makes the third source a uniform predicate.
++            // One output (Pu, bits 81..83, LUT in 64..66 | 72..76) goes through plop3. Ampere also writes a second one,
++            // Pv (bits 84..86) from the same three sources with its own LUT (bits 16..23): Persona 3 Reload has
++            // PLOP3.LUT P0, P1, P1, PT, P0, 0x80, 0xc8 (P0 = P1 & P0 and P1 = P1 | P0 at once). Each output is lowered
++            // on its own, from the sources as they were: PR saved in R251 first, the new Pu kept in R252 and Pu put
++            // back before Pv, then the new Pu restored. R250 and R253 are the single output's scratch.
++            std::string_view plop3_error;
++            const auto plop3 = [&](const Instruction& insn) -> bool {
++                const u32 target = insn.Bits(81, 3);
++                const u32 lut = insn.Bits(64, 3) | (insn.Bits(72, 5) << 3);
++                if ((native_predicate != 7 && insn.Bits(67, 1)) || target == 7 || insn.Bits(84, 3) != 7 ||
++                    insn.Bits(16, 8) || insn.words[1])
++                    { plop3_error = "native predicate LUT mode"; return false; }
++                if (!insn.Bits(67, 1) && (lut == 0xfe || lut == 0xa8 || lut == 0xef)) {
++                    emit(0x5090000000000000ULL | predicate | (u64{target} << 3) | 7 |
++                         (u64{insn.Bits(87, 4) ^ (lut == 0xef ? 8U : 0U)} << 12) | (u64{1} << 24) |
++                         (u64{insn.Bits(77, 4)} << 29) | (u64{insn.Bits(68, 4)} << 39) |
++                         (u64{lut != 0xa8} << 45));
++                    return true;
+                 }
+-                // Search PSETP's (x1 op1 x2) op2 x3 for a form with exactly the requested truth table.
+-                // Slot choices: 0..5 = A, !A, B, !B, C, !C; 6 = constant false; 7 = constant true.
+-                const auto slot_value = [](u32 choice, u32 row) -> u32 {
+-                    if (choice >= 6) return choice == 7 ? 1U : 0U;
+-                    return ((row >> (2 - choice / 2)) & 1) ^ (choice & 1);
+-                };
+-                const auto combine_bits = [](u32 op, u32 x, u32 y) -> u32 {
+-                    return op == 0 ? (x & y) : op == 1 ? (x | y) : (x ^ y);
+-                };
+-                u32 best = ~0U, best_cost = ~0U;
+-                for (u32 candidate = 0; candidate < 8 * 8 * 8 * 9; ++candidate) {
+-                    const u32 s1 = candidate % 8, s2 = (candidate / 8) % 8, s3 = (candidate / 64) % 8, ops = candidate / 512;
+-                    const u32 op1 = ops % 3, op2 = ops / 3;
+-                    bool match = true;
+-                    for (u32 row = 0; row < 8 && match; ++row) {
+-                        const u32 value = combine_bits(op2, combine_bits(op1, slot_value(s1, row), slot_value(s2, row)),
+-                                                       slot_value(s3, row));
+-                        match = value == ((lut >> row) & 1);
+-                    }
+-                    if (!match) continue;
+-                    u32 used = 0;
+-                    for (u32 choice : {s1, s2, s3}) if (choice < 6) used |= 1U << (choice / 2);
+-                    u32 cost = 0;
+-                    for (u32 k = 0; k < 3; ++k) if ((used >> k) & 1) cost += is_uniform[k] ? 4 : 1;
+-                    if (cost < best_cost) { best = candidate; best_cost = cost; }
++                if (!insn.Bits(67, 1) && (lut == 0x80 || lut == 8 || lut == 0x20 || lut == 2)) {
++                    emit(0x5090000000000000ULL | predicate | (u64{target} << 3) | 7 |
++                         (u64{insn.Bits(87, 4) ^ ((lut == 8 || lut == 2) ? 8U : 0U)} << 12) |
++                         (u64{insn.Bits(77, 4) ^ ((lut == 0x20 || lut == 2) ? 8U : 0U)} << 29) |
++                         (u64{insn.Bits(68, 4)} << 39));
++                    return true;
+                 }
+-                if (best == ~0U) return fail(index, "native predicate LUT truth table");
+-                const u32 chosen[3] = {best % 8, (best / 8) % 8, (best / 64) % 8};
+-                const u32 chosen_ops = best / 512;
+-                u64 slot_bits[3];
+-                u32 load_mask = 0, regular_mask = 0;
+-                for (u32 slot = 0; slot < 3; ++slot) {
+-                    const u32 choice = chosen[slot];
+-                    u32 register_index, negate;
+-                    if (choice >= 6) {
+-                        register_index = 7; negate = choice == 6 ? 1 : 0;
+-                    } else {
+-                        const u32 k = choice / 2;
+-                        register_index = reg[k]; negate = neg[k] ^ (choice & 1);
+-                        if (is_uniform[k]) load_mask |= 1U << register_index;
+-                        else if (register_index != 7) regular_mask |= 1U << register_index;
++                if (insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && insn.Bits(77, 4) == 7 &&
++                    (lut == 0x80 || lut == 0x40) && native_predicate == 7 && target < 6 &&
++                    insn.Bits(87, 3) != 6) {
++                    save_predicate();
++                    emit(0x3828000000070000ULL | 250 | (u64{239} << 8) |
++                         (u64{6 - insn.Bits(68, 4)} << 20));
++                    emit(0x3848000000070000ULL | 250 | (u64{250} << 8) | (u64{6} << 20));
++                    emit(0x38f0000000070000ULL | (u64{250} << 8) | (u64{0x40} << 20));
++                    emit(0x5090000000070000ULL | (u64{target} << 3) | 7 |
++                         (u64{insn.Bits(87, 4)} << 12) | (u64{7} << 29) |
++                         (u64{lut == 0x40 ? 14U : 6U} << 39));
++                    restore_predicate();
++                    return true;
++                }
++                const bool bounded_plop3 = insn.Bits(77, 4) == 7 && insn.Bits(87, 4) == 7 &&
++                    ((insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && (lut == 0x80 || lut == 0x40)) ||
++                     (!insn.Bits(67, 1) && insn.Bits(68, 4) == 7 && (lut == 0x80 || lut == 8)));
++                if (!bounded_plop3) {
++                    // Any other three-input truth table over P0-P6/UP0-UP6: search PSETP's (x1 op1 x2) op2 x3.
++                    // Operand k is A (bits 87..90), B (77..80) or C (68..71); the uniform form reads UPs from
++                    // all three, PLOP3 reads a UP only from C (selected by bit 67).
++                    const u32 fields[3] = {insn.Bits(87, 4), insn.Bits(77, 4), insn.Bits(68, 4)};
++                    u32 reg[3], neg[3];
++                    bool is_uniform[3];
++                    for (u32 k = 0; k < 3; ++k) {
++                        is_uniform[k] = (false || (k == 2 && insn.Bits(67, 1))) && (fields[k] & 7) != 7;
++                        neg[k] = fields[k] >> 3;
++                        reg[k] = is_uniform[k] ? 6 - (fields[k] & 7) : (fields[k] & 7);
++                    }
++                    // Search PSETP's (x1 op1 x2) op2 x3 for a form with exactly the requested truth table.
++                    // Slot choices: 0..5 = A, !A, B, !B, C, !C; 6 = constant false; 7 = constant true.
++                    const auto slot_value = [](u32 choice, u32 row) -> u32 {
++                        if (choice >= 6) return choice == 7 ? 1U : 0U;
++                        return ((row >> (2 - choice / 2)) & 1) ^ (choice & 1);
++                    };
++                    const auto combine_bits = [](u32 op, u32 x, u32 y) -> u32 {
++                        return op == 0 ? (x & y) : op == 1 ? (x | y) : (x ^ y);
++                    };
++                    u32 best = ~0U, best_cost = ~0U;
++                    for (u32 candidate = 0; candidate < 8 * 8 * 8 * 9; ++candidate) {
++                        const u32 s1 = candidate % 8, s2 = (candidate / 8) % 8, s3 = (candidate / 64) % 8, ops = candidate / 512;
++                        const u32 op1 = ops % 3, op2 = ops / 3;
++                        bool match = true;
++                        for (u32 row = 0; row < 8 && match; ++row) {
++                            const u32 value = combine_bits(op2, combine_bits(op1, slot_value(s1, row), slot_value(s2, row)),
++                                                           slot_value(s3, row));
++                            match = value == ((lut >> row) & 1);
++                        }
++                        if (!match) continue;
++                        u32 used = 0;
++                        for (u32 choice : {s1, s2, s3}) if (choice < 6) used |= 1U << (choice / 2);
++                        u32 cost = 0;
++                        for (u32 k = 0; k < 3; ++k) if ((used >> k) & 1) cost += is_uniform[k] ? 4 : 1;
++                        if (cost < best_cost) { best = candidate; best_cost = cost; }
++                    }
++                    if (best == ~0U) { plop3_error = "native predicate LUT truth table"; return false; }
++                    const u32 chosen[3] = {best % 8, (best / 8) % 8, (best / 64) % 8};
++                    const u32 chosen_ops = best / 512;
++                    u64 slot_bits[3];
++                    u32 load_mask = 0, regular_mask = 0;
++                    for (u32 slot = 0; slot < 3; ++slot) {
++                        const u32 choice = chosen[slot];
++                        u32 register_index, negate;
++                        if (choice >= 6) {
++                            register_index = 7; negate = choice == 6 ? 1 : 0;
++                        } else {
++                            const u32 k = choice / 2;
++                            register_index = reg[k]; negate = neg[k] ^ (choice & 1);
++                            if (is_uniform[k]) load_mask |= 1U << register_index;
++                            else if (register_index != 7) regular_mask |= 1U << register_index;
++                        }
++                        slot_bits[slot] = register_index | (u64{negate} << 3);
+                     }
+-                    slot_bits[slot] = register_index | (u64{negate} << 3);
++                    // A loaded uniform predicate must not overwrite a real predicate that is still read.
++                    if (load_mask & regular_mask) { plop3_error = "native predicate LUT truth table"; return false; }
++                    const u32 dest_position = false ? 6 - target : target;
++                    const u32 dest_mask = 1U << dest_position;
++                    // The PLOP3 destination is a live output; the UPLOP3 destination is only a staging slot.
++                    const u32 save_mask = false ? (load_mask | dest_mask) : (load_mask & ~dest_mask);
++                    if (save_mask) emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{save_mask} << 20));
++                    if (load_mask) emit(0x38f0000000070000ULL | (u64{239} << 8) | (u64{load_mask} << 20));
++                    emit(0x5090000000000000ULL | (false ? (u64{7} << 16) : predicate) |
++                         (u64{dest_position} << 3) | 7 | (slot_bits[0] << 12) | (u64{chosen_ops % 3} << 24) |
++                         (slot_bits[1] << 29) | (slot_bits[2] << 39) | (u64{chosen_ops / 3} << 45));
++                    if (false)
++                        emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{dest_mask} << 20));
++                    if (save_mask) emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{save_mask} << 20));
++                    return true;
+                 }
+-                // A loaded uniform predicate must not overwrite a real predicate that is still read.
+-                if (load_mask & regular_mask) return fail(index, "native predicate LUT truth table");
+-                const u32 dest_position = false ? 6 - target : target;
+-                const u32 dest_mask = 1U << dest_position;
+-                // The PLOP3 destination is a live output; the UPLOP3 destination is only a staging slot.
+-                const u32 save_mask = false ? (load_mask | dest_mask) : (load_mask & ~dest_mask);
+-                if (save_mask) emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{save_mask} << 20));
+-                if (load_mask) emit(0x38f0000000070000ULL | (u64{239} << 8) | (u64{load_mask} << 20));
+-                emit(0x5090000000000000ULL | (false ? (u64{7} << 16) : predicate) |
+-                     (u64{dest_position} << 3) | 7 | (slot_bits[0] << 12) | (u64{chosen_ops % 3} << 24) |
+-                     (slot_bits[1] << 29) | (slot_bits[2] << 39) | (u64{chosen_ops / 3} << 45));
+-                if (false)
+-                    emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{dest_mask} << 20));
+-                if (save_mask) emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{save_mask} << 20));
++                if (insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && (lut == 0x80 || lut == 0x40)) {
++                    emit(0x3828000000070000ULL | 250 | (u64{239} << 8) | (u64{6 - insn.Bits(68, 4)} << 20));
++                    if (lut == 0x40) emit(0x3840000000070000ULL | 250 | (u64{250} << 8) | (u64{1} << 20) |
++                         (u64{2} << 41) | (u64{7} << 48));
++                    emit(0x3848000000070000ULL | 250 | (u64{250} << 8) | (u64{target} << 20));
++                } else if (!insn.Bits(67, 1) && insn.Bits(68, 4) == 7 && (lut == 0x80 || lut == 8)) {
++                    emit(0x010000000007f000ULL | 250 | ((lut == 0x80 ? u64{1} << target : 0ULL) << 20));
++                } else { plop3_error = "native predicate LUT truth table"; return false; }
++                emit(0x38f0000000070000ULL | (u64{250} << 8) | (u64{1} << (target + 20)));
++                return true;
++            };
++            const u32 second_target = insn.Bits(84, 3);
++            if (second_target == 7) {
++                if (!plop3(insn)) return fail(index, plop3_error);
+                 break;
+             }
+-            if (insn.Bits(67, 1) && insn.Bits(68, 4) < 7 && (lut == 0x80 || lut == 0x40)) {
+-                emit(0x3828000000070000ULL | 250 | (u64{239} << 8) | (u64{6 - insn.Bits(68, 4)} << 20));
+-                if (lut == 0x40) emit(0x3840000000070000ULL | 250 | (u64{250} << 8) | (u64{1} << 20) |
+-                     (u64{2} << 41) | (u64{7} << 48));
+-                emit(0x3848000000070000ULL | 250 | (u64{250} << 8) | (u64{target} << 20));
+-            } else if (!insn.Bits(67, 1) && insn.Bits(68, 4) == 7 && (lut == 0x80 || lut == 8)) {
+-                emit(0x010000000007f000ULL | 250 | ((lut == 0x80 ? u64{1} << target : 0ULL) << 20));
+-            } else return fail(index, "native predicate LUT truth table");
+-            emit(0x38f0000000070000ULL | (u64{250} << 8) | (u64{1} << (target + 20)));
++            const u32 first_target = insn.Bits(81, 3);
++            const u32 second_lut = insn.Bits(16, 8);
++            if (first_target == 7 || first_target == second_target) return fail(index, "native predicate LUT mode");
++            Instruction first = insn, second = insn;
++            first.words[0] &= ~(0xffU << 16);
++            first.words[2] |= 7U << 20;
++            second.words[0] &= ~(0xffU << 16);
++            second.words[2] = (second.words[2] & ~((7U << 17) | 7U | (0x1fU << 8))) | (second_target << 17) | (7U << 20) |
++                (second_lut & 7) | ((second_lut >> 3) << 8);
++            const u64 first_mask = u64{1} << first_target;
++            emit(0x38e8000000070000ULL | 251 | (u64{255} << 8) | (u64{0x7f} << 20));
++            if (!plop3(first)) return fail(index, plop3_error);
++            emit(0x38e8000000070000ULL | 252 | (u64{255} << 8) | (first_mask << 20));
++            emit(0x38f0000000070000ULL | (u64{251} << 8) | (first_mask << 20));
++            if (!plop3(second)) return fail(index, plop3_error);
++            emit(0x38f0000000070000ULL | (u64{252} << 8) | (first_mask << 20));
+             break;
+         }
+         case 0x299: { // USHF with a register shift amount: funnel shift of a 32-bit half by Us.
+diff --git a/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp b/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp
+index 712aefa..973d0fd 100644
+--- a/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp
++++ b/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp
+@@ -86,19 +86,98 @@ std::optional<IndirectBranchTableInfo> TrackIndirectBranchTable(Environment& env
+     const Encoding shl{*shl_insn};
+     const IR::Reg shl_reg{shl.src_reg};
+ 
++    const Location after_shl{pos};
+     const std::optional<u64> imnmx_insn{TrackIMNMX(env, block_begin, pos, shl_reg)};
+-    if (!imnmx_insn) {
+-        return std::nullopt;
+-    }
+-    const Encoding imnmx{*imnmx_insn};
+-    if (imnmx.is_negative != 0) {
+-        return std::nullopt;
++    u32 max_index{};
++    if (imnmx_insn) {
++        const Encoding imnmx{*imnmx_insn};
++        if (imnmx.is_negative != 0) {
++            return std::nullopt;
++        }
++        max_index = static_cast<u32>(imnmx.immediate.Value());
++    } else {
++        // NVN2 programs lowered to Maxwell clamp the index with ISETP + SEL against a register a MOV32I set
++        // (SEL R, idx, Rbound, P), not with an IMNMX. From Hookshot (ZuanCrisp/Zelda-OOT-Port, GPL-3), where 30 of
++        // Ocarina of Time's foliage programs were rejected here.
++        // A bound read from a constant buffer (MOV from cbuf) is data, not code: OoT's 2 remaining foliage mesh
++        // programs clamp so. The table is then measured by reading it until an entry is not a plausible target, and
++        // capped by the bound when its constant is known at translation time.
++        const auto table_count{[&](std::optional<u64> movc, u32 extra) -> u32 {
++            const u32 t_index{static_cast<u32>(ldc.index)};
++            const s64 base{Decode(brx_insn) == Opcode::JMX ? 0 : static_cast<s64>(brx_pos.Offset())};
++            u32 count{0};
++            for (u32 i = 0; i < 256; ++i) {
++                const s32 rel{static_cast<s32>(env.ReadCbufValue(t_index, cbuf_offset + i * 4))};
++                const s64 target{base + rel + brx_offset + 8};
++                const bool ok{(rel & 7) == 0 && rel > -0x40000 && rel < 0x40000 &&
++                              target >= static_cast<s64>(block_begin.Offset()) && target < 0x400000};
++                if (!ok) break;
++                ++count;
++            }
++            u32 bound{0};
++            if (movc) {
++                bound = env.ReadCbufValue(static_cast<u32>((*movc >> 34) & 0x1f),
++                                          static_cast<u32>(((*movc >> 20) & 0x3fff) * 4));
++                if (bound > 0 && bound + extra < count) count = bound + extra;
++            }
++            return count;
++        }};
++        const auto find_movc{[&](Location from, IR::Reg reg) {
++            return Track(env, block_begin, from, [reg](u64 insn, Opcode opcode) {
++                return opcode == Opcode::MOV_cbuf && Encoding{insn}.dest_reg == reg;
++            });
++        }};
++        Location at{after_shl};
++        const std::optional<u64> sel_insn{Track(env, block_begin, at, [shl_reg](u64 insn, Opcode opcode) {
++            return opcode == Opcode::SEL_reg && Encoding{insn}.dest_reg == shl_reg;
++        })};
++        u32 count{0};
++        bool measured{false};
++        if (!sel_insn) {
++            measured = true;
++            // ISETP.LT against the bound and a branch around the jump: indices 0..bound-1
++            Location at2{after_shl};
++            const std::optional<u64> isetp{Track(env, block_begin, at2, [shl_reg](u64 insn, Opcode opcode) {
++                return opcode == Opcode::ISETP_reg && Encoding{insn}.src_reg == shl_reg;
++            })};
++            count = table_count(isetp ? find_movc(at2, static_cast<IR::Reg>((*isetp >> 20) & 0xff))
++                                      : std::optional<u64>{}, 0);
++        } else {
++            const IR::Reg bound_reg{static_cast<IR::Reg>((*sel_insn >> 20) & 0xff)};
++            Location at_mov{at};
++            const std::optional<u64> mov_insn{Track(env, block_begin, at_mov, [bound_reg](u64 insn, Opcode opcode) {
++                return (opcode == Opcode::MOV32I || opcode == Opcode::MOV_cbuf) && Encoding{insn}.dest_reg == bound_reg;
++            })};
++            if (!mov_insn) {
++                return std::nullopt;
++            }
++            if (Decode(*mov_insn) == Opcode::MOV32I) {
++                max_index = static_cast<u32>((*mov_insn >> 20) & 0xffffffffULL);
++                if (max_index > 255) {   // (a table that large is not a clamp of this kind)
++                    return std::nullopt;
++                }
++            } else {
++                measured = true;
++                count = table_count(mov_insn, 1);   // SEL clamps to the bound itself: indices 0..bound
++            }
++        }
++        if (count) {
++            return IndirectBranchTableInfo{
++                .cbuf_index = cbuf_index,
++                .cbuf_offset = cbuf_offset,
++                .num_entries = count,
++                .branch_offset = brx_offset,
++                .branch_reg = brx_reg,
++            };
++        }
++        if (measured) {   // (a measured table with no plausible entry)
++            return std::nullopt;
++        }
+     }
+-    const u32 imnmx_immediate{static_cast<u32>(imnmx.immediate.Value())};
+     return IndirectBranchTableInfo{
+         .cbuf_index = cbuf_index,
+         .cbuf_offset = cbuf_offset,
+-        .num_entries = imnmx_immediate + 1,
++        .num_entries = max_index + 1,
+         .branch_offset = brx_offset,
+         .branch_reg = brx_reg,
+     };
