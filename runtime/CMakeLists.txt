@@ -46,6 +46,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/device.cpp
   src/nnsdk/nvn/cmdbuf.cpp
   src/nnsdk/nvn/checkpoints.cpp
+  src/nnsdk/nvn/dlss.cpp
   src/nnsdk/nvn/formats.cpp
   src/nnsdk/nvn/bcn.cpp
   src/nnsdk/nvn/astc.cpp
