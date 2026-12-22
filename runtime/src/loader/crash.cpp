@@ -102,6 +102,23 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
     for (int r = 0; r < 29; r++) fprintf(out, "x%-2d %016llx%s", r, mc.regs[r], r % 4 == 3 ? "\n" : "  ");
     fprintf(out, "\nfp  %016llx  sp  %016llx\n", mc.regs[29], mc.sp);
     dump_recent_stubs(out);
+    // What the registers point to (the first 48 bytes, each 8-byte word as an address when it is one): an object's
+    // vtable, a list's links. Only readable addresses, each once.
+    if (!snapshot) {
+        fprintf(out, "Memoria a la que apuntan los registros:\n");
+        uint64_t seen[29] = {};
+        for (int r = 0; r < 29; r++) {
+            const uint64_t a = mc.regs[r] & ~uint64_t{7};
+            bool dup = false;
+            for (int k = 0; k < r; k++) dup |= seen[k] == a;
+            seen[r] = a;
+            if (dup || a < 0x10000 || !readable(a) || !readable(a + 40)) continue;
+            const auto* w = reinterpret_cast<const uint64_t*>(a);
+            fprintf(out, "  x%-2d %016llx:", r, static_cast<unsigned long long>(a));
+            for (int k = 0; k < 6; k++) fprintf(out, " %s", describe_addr(w[k]).c_str());
+            fprintf(out, "\n");
+        }
+    }
     fprintf(out, "Backtrace (cadena de x29):\n");
     uint64_t fp = mc.regs[29];
     for (int depth = 0; depth < 24 && fp && !(fp & 7) && readable(fp); depth++) {
