@@ -620,7 +620,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     void exportLayout() {
         start(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
-                .putExtra(Intent.EXTRA_TITLE, "p3r-touch-layout.zip"), EXPORT_LAYOUT);
+                .putExtra(Intent.EXTRA_TITLE, "mhs3-touch-layout.zip"), EXPORT_LAYOUT);
     }
 
     void importLayout() {
@@ -642,7 +642,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     void exportShaders() {
         start(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
-                .putExtra(Intent.EXTRA_TITLE, "p3r-shaders.zip"), EXPORT_SHADERS);
+                .putExtra(Intent.EXTRA_TITLE, "mhs3-shaders.zip"), EXPORT_SHADERS);
     }
 
     private void shadersPicked(int request, Uri uri) {

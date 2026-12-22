@@ -147,7 +147,7 @@ final class SaveFiles {
 
     static Zip exportSwitch(File data) throws IOException {
         Map<String, byte[]> files = current(data);
-        return new Zip("p3r-save " + stamp() + ".zip", zip(files, "save/"),
+        return new Zip("mhs3-save " + stamp() + ".zip", zip(files, "save/"),
                 "Save exported (" + files.size() + " files): for the Switch (JKSV, Checkpoint), Eden or Yuzu as it is.");
     }
 

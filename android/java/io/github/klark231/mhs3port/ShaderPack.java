@@ -25,7 +25,7 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 // The shader pack and the caches it goes with (runtime/src/nnsdk/nvn/program.cpp, record_shader and warmup_loop):
-// <data>/p3r_shaders.pack is the game's shaders in MH Rise's pack format ("RSPK", version 1 and the count, then
+// <data>/mhs3_shaders.pack is the game's shaders in MH Rise's pack format ("RSPK", version 1 and the count, then
 // per shader its print (8 bytes), stage (4: 5 is compute), code size (4), the 0x880-byte control section and the code).
 // The runtime adds each shader the game uses (Persona 3 Reload keeps its shaders inside its Unreal packages, in a form
 // no tool reads yet, so there is no pack made from the game files).
@@ -38,9 +38,9 @@ import java.util.zip.ZipOutputStream;
 final class ShaderPack {
     private ShaderPack() {}
 
-    static final String NAME = "p3r_shaders.pack", DONE = "spirv_warm.done";
+    static final String NAME = "mhs3_shaders.pack", DONE = "spirv_warm.done";
     // A pack with every shader of the game (none can be made from P3R's files yet); the warm-up reads it after NAME
-    static final String GAME = "p3r_shaders_game.pack";
+    static final String GAME = "mhs3_shaders_game.pack";
     // What an export carries besides the pack. Not pipelines.bin: that is the driver's own cache, of no use to another.
     static final String[] CACHES = {"spirv.bin", "pipelines_estado.bin", "pipelines_recientes.bin"};
     private static final int CONTROL = 0x880;

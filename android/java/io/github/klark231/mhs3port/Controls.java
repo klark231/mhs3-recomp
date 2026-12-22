@@ -331,7 +331,7 @@ final class Controls {
     // Everything about the touch controls: what shows, where, how it looks, the combos and their controller buttons
     org.json.JSONObject toJson() throws org.json.JSONException {
         org.json.JSONObject o = new org.json.JSONObject();
-        o.put("format", "p3r-touch-layout").put("version", 1);
+        o.put("format", "mhs3-touch-layout").put("version", 1);
         o.put("opacity", opacity).put("size", size).put("slide", slide).put("stickPress", stickPress)
                 .put("cameraSwipe", cameraSwipe).put("swipeSpeed", swipeSpeed).put("touchDeadzone", touchDeadzone);
         org.json.JSONObject controls = new org.json.JSONObject();
@@ -361,7 +361,7 @@ final class Controls {
     // missing ones keep their place; the pictures are put in place by the caller.
     void fromJson(org.json.JSONObject o) throws org.json.JSONException {
         String format = o.optString("format");
-        if (!"p3r-touch-layout".equals(format) && !"ge3-touch-layout".equals(format) && !"mhrise-touch-layout".equals(format)) throw new org.json.JSONException("not a layout");
+        if (!"mhs3-touch-layout".equals(format) && !"p3r-touch-layout".equals(format) && !"ge3-touch-layout".equals(format) && !"mhrise-touch-layout".equals(format)) throw new org.json.JSONException("not a layout");
         opacity = clampInt(o.optInt("opacity", opacity), 20, 100);
         size = clampInt(o.optInt("size", size), 60, 160);
         slide = o.optBoolean("slide", slide);

@@ -792,7 +792,7 @@ long available_mb() {
 }
 
 // --- Shader pack (Settings → Performance → Memory and shaders; from MH Rise) ---
-// <data>/p3r_shaders.pack: the game's shaders, each with its control section, in MH Rise's pack format ("RSPK", version
+// <data>/mhs3_shaders.pack: the game's shaders, each with its control section, in MH Rise's pack format ("RSPK", version
 // 1, the count, then per shader its print, stage, code size, the 0x880-byte control section and the code). Every shader
 // the game uses goes in it the first time this runtime sees it (record_shader); tools/ge3_shader_pack.py makes one with
 // all of them from the game's own package (nativeNXx64/sa/NX_64/root.arc: ~20 000 vertex and pixel shaders, no compute), and the settings import one (merged in) or export it with the caches. A warm-up thread
@@ -802,10 +802,10 @@ long available_mb() {
 // minute after the start, with a pause between shaders and none while the system has less than 1.5 GB free (2 GB for the
 // biggest). <data>/no_shader_warmup (live) pauses it; <data>/no_shader_record stops the recording.
 constexpr uint32_t kPackControl = 0x880;
-constexpr char kPackName[] = "/p3r_shaders.pack";
+constexpr char kPackName[] = "/mhs3_shaders.pack";
 // Every shader of the game, made by the app from the game files (ShaderPackBuilder.java): read after kPackName, never
 // written here
-constexpr char kGamePackName[] = "/p3r_shaders_game.pack";
+constexpr char kGamePackName[] = "/mhs3_shaders_game.pack";
 
 std::string data_dir() {
     const char* data = getenv("NIER_DATA");
@@ -815,7 +815,7 @@ std::string data_dir() {
 struct PackShader {
     uint64_t print, offset;  // offset: its control section in the pack
     uint32_t stage, size;
-    uint32_t file = 0;  // warmup_loop: 0 p3r_shaders.pack, 1 p3r_shaders_game.pack
+    uint32_t file = 0;  // warmup_loop: 0 mhs3_shaders.pack, 1 mhs3_shaders_game.pack
 };
 
 // The pack's shaders (empty if it isn't one this runtime reads)

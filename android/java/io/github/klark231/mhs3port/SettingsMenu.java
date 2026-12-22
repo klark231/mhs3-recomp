@@ -970,9 +970,9 @@ final class SettingsMenu {
                 new String[] {tr("Background", "后台"), tr("Fast (before playing)", "快速（游玩前）"), tr("Off", "关闭")},
                 new String[] {null, "shader_warmup_fast", "no_shader_warmup"});
         action(tr("Import shaders (.pack or .zip)", "导入着色器（.pack 或 .zip）"),
-                tr("A p3r_shaders.pack (or a zip with it) is merged into the one here. A zip exported from this menu also "
+                tr("A mhs3_shaders.pack (or a zip with it) is merged into the one here. A zip exported from this menu also "
                         + "brings its caches (translated shaders and pipeline lists), which replace these. From the next start.",
-                        "将 p3r_shaders.pack（或包含它的 zip）合并到现有包中。从此菜单导出的 zip 还会带上缓存（已翻译的着色器和管线列表），并替换现有缓存。下次启动生效。"),
+                        "将 mhs3_shaders.pack（或包含它的 zip）合并到现有包中。从此菜单导出的 zip 还会带上缓存（已翻译的着色器和管线列表），并替换现有缓存。下次启动生效。"),
                 () -> {
                     dialog.dismiss();
                     activity.importShaders();
@@ -987,7 +987,7 @@ final class SettingsMenu {
                 });
         if (pack != null)
             action(tr("Remove the shader pack", "移除着色器包"),
-                    tr("Deletes p3r_shaders.pack. What it built stays in the SPIR-V cache.", "删除 p3r_shaders.pack。已编译的内容仍保留在 SPIR-V 缓存中。"),
+                    tr("Deletes mhs3_shaders.pack. What it built stays in the SPIR-V cache.", "删除 mhs3_shaders.pack。已编译的内容仍保留在 SPIR-V 缓存中。"),
                     () -> {
                         ShaderPack.remove(folder);
                         build();
