@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 
 #include <unistd.h>
 
@@ -228,7 +229,10 @@ uint32_t nvnEventGetValue(const void* event) {
 }
 // NVNeventSignalMode: WRITE 0, ADD 1. Desde la CPU, al momento.
 void nvnEventSignal(void* event, int mode, uint32_t value) {
-    if (Event* e = g_events.get(event)) nvn::signal_event_value(e->value, mode, value);
+    if (Event* e = g_events.get(event)) {
+        nvn::note_event_signaler(e->value);
+        nvn::signal_event_value(e->value, mode, value);
+    }
 }
 void* nvnEventGetMemoryPool(const void* event) {
     Event* e = g_events.get(event);
@@ -367,6 +371,19 @@ void nvn::signal_event_value(uint32_t* value, int mode, uint32_t v) {
         __atomic_fetch_add(value, v, __ATOMIC_ACQ_REL);
     else
         __atomic_store_n(value, v, __ATOMIC_RELEASE);
+}
+namespace {
+std::mutex g_signalers_m;
+std::unordered_set<const uint32_t*> g_signalers;
+}  // namespace
+void nvn::note_event_signaler(const uint32_t* value) {
+    if (!value) return;
+    std::lock_guard lock(g_signalers_m);
+    g_signalers.insert(value);
+}
+bool nvn::event_has_signaler(const uint32_t* value) {
+    std::lock_guard lock(g_signalers_m);
+    return g_signalers.count(value) != 0;
 }
 uint32_t* nvn::event_value(const void* event) {
     Event* e = g_events.get(event);

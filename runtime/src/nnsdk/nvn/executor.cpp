@@ -11298,6 +11298,19 @@ void Executor::wait_event(const cmd::Event& e) {
         return e.mode == 1 ? static_cast<int32_t>(now - e.v) >= 0 : now == e.v;
     };
     if (ready()) return;
+    // Nothing has ever been set up to signal it (no SignalEvent recorded, no nvnEventSignal): waiting would only run out
+    // the limit, 100 ms in every submit that has it (MH Stories 3: two such waits a frame held it under 5 fps on a
+    // black screen). Its signal may come from something not emulated yet; logged once per event. <data>/esperar_eventos_mudos: wait anyway.
+    static const bool wait_mute = NVN_FLAG("esperar_eventos_mudos");
+    if (!wait_mute && !nvn::event_has_signaler(e.value)) {
+        static std::mutex m;
+        static std::unordered_set<const uint32_t*> told;
+        std::lock_guard lock(m);
+        if (told.size() < 32 && told.insert(e.value).second)
+            NVN_LOG("WaitEvent: nada señala el evento en %p (espera %s %u, vale %u): no se espera\n",
+                    static_cast<const void*>(e.value), e.mode == 1 ? ">=" : "==", e.v, __atomic_load_n(e.value, __ATOMIC_ACQUIRE));
+        return;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(50));
     static int logged = 0;
