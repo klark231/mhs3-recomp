@@ -1958,8 +1958,17 @@ Tick ConvertToTick(TimeSpan t) {
 // Alineada como en la consola (VammManager::AllocateAddressRegion, sdk+0x145e00): a 2 MB las regiones de 2 MB o más y
 // a 64 KB las menores. Unreal reparte su región en bloques cuya alineación da por hecha (MallocBinned3: "alignment was
 // too large for OS" si un bloque no sale alineado). Se mapea de más y se devuelve la primera dirección alineada.
+//
+// Big regions go further, to their size rounded up to a power of two (up to 1 GB): RE Engine on the Switch 2 (Monster
+// Hunter Stories 3) carves its 32 GB region into 4 MB segments and finds a block's segment header by masking the
+// address (ptr & ~0x3fffff, its operator delete at main+0x23eec), so the region has to start on 4 MB at least. With
+// only 2 MB it read a header from the middle of the previous segment and freed through garbage. Only addresses are
+// spent: the extra is never committed. <data>/region_align_2mb: 2 MB, as before.
 Result AllocateAddressRegion(uintptr_t* out, size_t size) {
-    const size_t align = size >= (size_t{2} << 20) ? size_t{2} << 20 : size_t{64} << 10;
+    static const bool two_mb = NVN_FLAG("region_align_2mb");
+    size_t align = size >= (size_t{2} << 20) ? size_t{2} << 20 : size_t{64} << 10;
+    if (!two_mb && size > align)
+        while (align < size && align < (size_t{1} << 30)) align <<= 1;
     const size_t mapped = size + align;
     bool rw = true;
     void* p = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
