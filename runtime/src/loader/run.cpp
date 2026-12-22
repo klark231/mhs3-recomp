@@ -93,6 +93,26 @@ void* game_thread(void*) {
         printf("→ nninitStartup\n");
         startup();
     }
+    // PROBE (MH Stories 3, main build A95373DF): who reads and writes the vector at main+0xbd4c0c8 in its first 20 s. A
+    // static registration list (main+0x6a74a18 appends to it) whose data pointer holds garbage (0x735f486341) by the
+    // time it grows, and its delete crashes (main+0x23f00). <data>/probe = "<main offset in hex> <bytes>" probes another
+    // range instead; <data>/no_probe, none.
+    {
+        static const uint8_t kMhs3Build[4] = {0xa9, 0x53, 0x73, 0xdf};
+        const char* data = getenv("NIER_DATA");
+        const std::string dir = data ? data : ".";
+        uint64_t offset = 0, bytes = 0;
+        if (FILE* f = fopen((dir + "/probe").c_str(), "r")) {
+            unsigned long long o = 0, n = 0;
+            if (fscanf(f, "%llx %llu", &o, &n) == 2) offset = o, bytes = n;
+            fclose(f);
+        } else if (memcmp(g_main.build_id, kMhs3Build, sizeof kMhs3Build) == 0) {
+            offset = 0xbd4c0c8, bytes = 16;
+        }
+        if (offset && bytes && access((dir + "/no_probe").c_str(), F_OK) != 0)
+            watch_reads(reinterpret_cast<uint64_t>(g_main.base) + offset,
+                        reinterpret_cast<uint64_t>(g_main.base) + offset + bytes, "main_probe", 20);
+    }
     if (g_main.init) {
         // El DT_INIT del crt0 de Nintendo recorre él mismo el .init_array
         // (cuando __nnmusl_init_dso devuelve 0): no hay que correrlo otra vez.
