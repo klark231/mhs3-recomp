@@ -25,6 +25,16 @@ bool patch(Module& mod, std::string& err);
 // (el hilo principal) la reciben entonces.
 void set_template(const void* image, size_t image_size, size_t total_size, size_t align);
 
+// TLS of a module other than main (a subsdk built as a shared library: Monster Hunter Stories 3's subsdk1 reaches its
+// thread_locals through TLS descriptors, R_AARCH64_TLSDESC, not local-exec offsets). Each such module gets its own
+// area in every thread's block, past main's, at a fixed offset from the game's TP: module_offset gives it (assigned
+// on the first call, at relocation, before the module's DT_INIT says how big its TLS is); set_template then fills it
+// when that module's crt0 reports its .tdata (the image's address says which module it is). 0: no room left.
+uint64_t module_offset(const Module& mod);
+// The resolver a TLS descriptor points to: returns in x0 the offset stored in the descriptor's second word (static
+// TLS, as rtld's _dl_tlsdesc_return), touching nothing else.
+extern "C" void nier_tlsdesc_return();
+
 // Al empezar un hilo del juego: crea su bloque. Si un hilo llega al código del juego sin pasar por aquí (un
 // pthread_create del propio juego), el stub lo crea la primera vez que el juego lee su TLS.
 void thread_start();

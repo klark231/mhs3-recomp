@@ -21,6 +21,9 @@ constexpr size_t kTcbSize = 16;   // musl en AArch64: el bloque del módulo va d
 // Bloque de los hilos que existen antes de conocer la plantilla (el principal, antes de DT_INIT). Tiene que caber el
 // TLS entero del juego: el de Unreal Engine 5 pasa de una página (Final Fantasy Resonance: 4121 bytes).
 constexpr size_t kProvisionalSize = 64 << 10;
+// The other modules' areas (module_offset): from TP + kProvisionalSize, kModuleArea bytes each, at most kMaxModules.
+constexpr size_t kModuleArea = 32 << 10;
+constexpr size_t kMaxModules = 3;
 
 struct Template {
     const uint8_t* image = nullptr;
@@ -30,6 +33,12 @@ struct Template {
 
 std::mutex g_m;
 Template g_tpl;
+struct ModuleTls {
+    const Module* mod = nullptr;
+    size_t base = 0;  // its area's offset from the game's TP
+    Template tpl;
+};
+std::vector<ModuleTls> g_modules;  // (only grows, under g_m)
 std::vector<uint8_t*> g_blocks;  // bloques vivos, para darles la plantilla si llega tarde
 pthread_key_t g_key;
 pthread_once_t g_key_once = PTHREAD_ONCE_INIT;
@@ -42,6 +51,15 @@ uintptr_t* bionic_tp() {
 
 void fill(uint8_t* block) {
     if (g_tpl.known) memcpy(block + g_tpl.offset, g_tpl.image, g_tpl.image_size);
+    for (const ModuleTls& m : g_modules)
+        if (m.tpl.known) memcpy(block + m.tpl.offset, m.tpl.image, m.tpl.image_size);
+}
+
+// The block's size: main's TLS (or the provisional room before it is known), and every other module's area.
+size_t block_size() {
+    size_t size = g_tpl.known ? g_tpl.offset + g_tpl.total_size : kProvisionalSize;
+    if (!g_modules.empty()) size = std::max(size, g_modules.back().base + kModuleArea);
+    return size;
 }
 
 void free_block(void* p) {
@@ -62,7 +80,7 @@ uintptr_t ensure() {
     std::lock_guard lock(g_m);
     // Sin plantilla aún (el hilo principal antes de DT_INIT) se reserva de sobra; set_template la copia luego.
     const size_t align = std::max<size_t>(g_tpl.align, 16);
-    const size_t size = ((g_tpl.known ? g_tpl.offset + g_tpl.total_size : kProvisionalSize) + align - 1) & ~(align - 1);
+    const size_t size = (block_size() + align - 1) & ~(align - 1);
     auto* block = static_cast<uint8_t*>(aligned_alloc(align, size));
     memset(block, 0, size);
     fill(block);
@@ -86,9 +104,47 @@ extern "C" uintptr_t nier_tls_ensure_thread() { return ensure(); }
 
 void thread_start() { ensure(); }
 
+uint64_t module_offset(const Module& mod) {
+    std::lock_guard lock(g_m);
+    for (const ModuleTls& m : g_modules)
+        if (m.mod == &mod) return m.base;
+    if (g_modules.size() >= kMaxModules) return 0;
+    if (!g_blocks.empty()) {  // (blocks already made would be too small for it)
+        printf("[aviso] TLS de %s: ya hay %zu hilos con bloque, sin sitio para él\n", mod.name.c_str(), g_blocks.size());
+        return 0;
+    }
+    ModuleTls m;
+    m.mod = &mod;
+    m.base = kProvisionalSize + g_modules.size() * kModuleArea;
+    g_modules.push_back(m);
+    printf("TLS de %s: su área en TP+%#zx (%zu KB)\n", mod.name.c_str(), m.base, kModuleArea >> 10);
+    return m.base;
+}
+
 void set_template(const void* image, size_t image_size, size_t total_size, size_t align) {
     std::lock_guard lock(g_m);
-    if (g_tpl.known) return;  // un solo módulo con TLS: main
+    // Another module's TLS (its .tdata inside it): its own area, the image placed as musl would at that offset.
+    const auto addr = reinterpret_cast<uintptr_t>(image);
+    for (ModuleTls& m : g_modules) {
+        const auto lo = reinterpret_cast<uintptr_t>(m.mod->base);
+        if (addr < lo || addr >= lo + m.mod->size) continue;
+        if (m.tpl.known) return;
+        // At the area's start: the descriptors already hold base + the variable's offset in the segment. The block is
+        // allocated aligned to at least 16 and base is a multiple of 32 KB, so up to 16 the start is aligned as asked.
+        const size_t a = std::max<size_t>(align, 1);
+        const size_t offset = m.base;
+        if (total_size > kModuleArea || a > 16) {
+            printf("[aviso] TLS de %s: %zu bytes alineados a %zu no caben en su área de %zu KB\n", m.mod->name.c_str(),
+                   total_size, a, kModuleArea >> 10);
+            return;
+        }
+        m.tpl = {static_cast<const uint8_t*>(image), image_size, total_size, a, offset, true};
+        printf("TLS de %s: %zu bytes (%zu de .tdata) en TP+%#zx; %zu hilos ya tenían bloque\n", m.mod->name.c_str(),
+               total_size, image_size, offset, g_blocks.size());
+        for (uint8_t* block : g_blocks) memcpy(block + offset, image, image_size);
+        return;
+    }
+    if (g_tpl.known) return;  // main's, once
     g_tpl.image = static_cast<const uint8_t*>(image);
     g_tpl.image_size = image_size;
     g_tpl.total_size = total_size;
@@ -176,3 +232,14 @@ bool patch(Module& mod, std::string& err) {
 }
 
 }  // namespace tls
+
+// static TLS descriptor resolver: x0 = &descriptor; the offset from TP is in its second word.
+asm(R"(
+    .text
+    .global nier_tlsdesc_return
+    .type nier_tlsdesc_return, %function
+nier_tlsdesc_return:
+    ldr x0, [x0, #8]
+    ret
+    .size nier_tlsdesc_return, . - nier_tlsdesc_return
+)");

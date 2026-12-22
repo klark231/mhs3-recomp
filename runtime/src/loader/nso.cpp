@@ -1,4 +1,5 @@
 #include "loader/nso.h"
+#include "loader/tls.h"
 
 #include <sys/mman.h>
 
@@ -14,7 +15,7 @@ constexpr int64_t DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_S
                   DT_RELASZ = 8, DT_INIT = 12, DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_INIT_ARRAYSZ = 27,
                   DT_RELRSZ = 35, DT_RELR = 36, DT_GNU_HASH = 0x6FFFFEF5;
 constexpr uint32_t R_AARCH64_ABS64 = 257, R_AARCH64_GLOB_DAT = 1025, R_AARCH64_JUMP_SLOT = 1026,
-                   R_AARCH64_RELATIVE = 1027;
+                   R_AARCH64_RELATIVE = 1027, R_AARCH64_TLS_TPREL64 = 1030, R_AARCH64_TLSDESC = 1031;
 constexpr uint16_t SHN_ABS = 0xFFF1;
 
 std::vector<const Module*> g_modules;
@@ -249,6 +250,35 @@ bool relocate(Module& mod, const ImportResolver& resolve, std::string& err) {
             case R_AARCH64_ABS64:
             case R_AARCH64_GLOB_DAT:
             case R_AARCH64_JUMP_SLOT: *where = sym_addr(sym) + r.addend; break;
+            // Thread-locals of a module built as a shared library (MH Stories 3's subsdk1): static TLS in its own area
+            // of the game's per-thread block (tls::module_offset). A descriptor is two words, the resolver and its
+            // argument (the offset from TP); TPREL64 is that offset alone (initial-exec). Only the module's own
+            // variables (symbol 0 or one it defines): another module's TLS would need its area, not seen yet.
+            case R_AARCH64_TLSDESC:
+            case R_AARCH64_TLS_TPREL64: {
+                const ElfSym* s = sym ? &mod.symbols[sym] : nullptr;
+                if (s && !s->defined()) {
+                    err = mod.name + ": TLS de otro módulo (" + s->name + ")";
+                    return false;
+                }
+                const uint64_t base = tls::module_offset(mod);
+                if (!base) {
+                    err = mod.name + ": sin sitio para su TLS";
+                    return false;
+                }
+                const uint64_t offset = base + (s ? s->value : 0) + r.addend;
+                if (type == R_AARCH64_TLS_TPREL64) {
+                    *where = offset;
+                } else {
+                    if (r.offset + 16 > mod.size) {
+                        err = mod.name + ": descriptor TLS fuera de rango";
+                        return false;
+                    }
+                    where[0] = reinterpret_cast<uint64_t>(&tls::nier_tlsdesc_return);
+                    where[1] = offset;
+                }
+                break;
+            }
             default: err = mod.name + ": relocación no soportada " + std::to_string(type); return false;
         }
     }
