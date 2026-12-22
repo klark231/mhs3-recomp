@@ -1,4 +1,5 @@
 #include "loader/probe.h"
+#include "nnsdk/ini.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -8,6 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
 #include <vector>
 
 extern "C" void nier_probe_slow();
@@ -77,11 +81,22 @@ extern "C" void nier_on_probe(uint64_t id, const uint64_t* regs, const uint64_t*
 bool install(Module& mod, std::string& err) {
     g_base = reinterpret_cast<uint64_t>(mod.base), g_size = mod.size;
     const char* data = getenv("NIER_DATA");
-    std::ifstream in(std::string(data ? data : ".") + "/sondas");
-    if (!in) {
-        printf("[sonda] sin fichero sondas (Settings → Debug → Code probes)\n");
-        return true;
+    // From mhs3.ini (sondas = main+0x525ee4 5 x23=0, main+0x7080858 5 x0=0: probes separated by commas; Settings →
+    // Debug → Code probes writes it), or else from <data>/sondas, one per line.
+    std::string list;
+    {
+        const auto values = nnsdk::ini::read();
+        if (auto it = values.find("sondas"); it != values.end()) {
+            list = it->second;
+            for (char& c : list)
+                if (c == ',') c = '\n';
+        } else {
+            std::ifstream file(std::string(data ? data : ".") + "/sondas");
+            list.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        }
     }
+    if (list.find("main+") == std::string::npos) return true;
+    std::istringstream in(list);
     // Al final del área de parches; los stubs de TLS van desde el principio (tls.cpp comprueba que no lleguen).
     uint8_t* area = mod.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize;
     auto* veneer = reinterpret_cast<uint32_t*>(area);
@@ -92,6 +107,7 @@ bool install(Module& mod, std::string& err) {
     auto* text = mod.base + mod.seg_off[0];
     std::string line;
     while (std::getline(in, line) && g_count < 64) {
+        line.erase(0, line.find_first_not_of(" \t"));
         uint64_t offset = 0;
         unsigned limit = 40;
         int cond_reg = -1;
