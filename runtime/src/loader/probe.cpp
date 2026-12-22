@@ -19,6 +19,8 @@ struct Probe {
     uint64_t offset;  // en main
     uint32_t limit;
     std::atomic<uint32_t> hits{0};
+    int cond_reg = -1;        // "xN=V" after the count: only hits where xN == V are logged (and counted)
+    uint64_t cond_value = 0;
 };
 
 Probe g_probes[64];
@@ -48,6 +50,12 @@ uint32_t branch(const void* from, const void* to, uint32_t opcode) {
 extern "C" void nier_on_probe(uint64_t id, const uint64_t* regs, const uint64_t* stub) {
     if (id >= g_count) return;
     Probe& p = g_probes[id];
+    if (p.cond_reg >= 0) {
+        // regs: x0..x15, x18, then x19..x28 (x16, x17 aren't there: not allowed in a condition)
+        const int r = p.cond_reg;
+        const uint64_t v = r <= 15 ? regs[r] : r == 18 ? regs[16] : regs[17 + (r - 19)];
+        if (v != p.cond_value) return;
+    }
     const uint32_t n = p.hits++;
     if (n >= p.limit) return;
     char name[32] = "?";
@@ -83,7 +91,11 @@ bool install(Module& mod, std::string& err) {
     while (std::getline(in, line) && g_count < 64) {
         uint64_t offset = 0;
         unsigned limit = 40;
-        if (sscanf(line.c_str(), "main+%lx %u", &offset, &limit) < 1) continue;
+        int cond_reg = -1;
+        unsigned long long cond_value = 0;
+        const int fields = sscanf(line.c_str(), "main+%lx %u x%d=%llx", &offset, &limit, &cond_reg, &cond_value);
+        if (fields < 1) continue;
+        if (fields < 4 || cond_reg < 0 || cond_reg > 28 || cond_reg == 16 || cond_reg == 17) cond_reg = -1;
         if (offset % 4 || offset >= mod.seg_size[0]) {
             printf("[sonda] main+%#lx no está en el text\n", offset);
             continue;
@@ -105,8 +117,13 @@ bool install(Module& mod, std::string& err) {
         stub[7] = branch(&stub[7], site + 1, 0x14000000);  // b de vuelta
         g_probes[id].offset = offset;
         g_probes[id].limit = limit;
+        g_probes[id].cond_reg = cond_reg;
+        g_probes[id].cond_value = cond_value;
         *site = branch(site, stub, 0x14000000);
-        printf("[sonda] puesta en main+%#lx (%u veces)\n", offset, limit);
+        if (cond_reg >= 0)
+            printf("[sonda] puesta en main+%#lx (%u veces, solo con x%d = %#llx)\n", offset, limit, cond_reg, cond_value);
+        else
+            printf("[sonda] puesta en main+%#lx (%u veces)\n", offset, limit);
         g_count++;
     }
     (void)err;
