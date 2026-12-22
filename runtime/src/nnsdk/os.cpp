@@ -1025,6 +1025,17 @@ void record_stack(ThreadType* type) {
         stack = static_cast<uint8_t*>(stack) + guard;
         size -= guard;
     }
+    // Whole pages, as the console's stacks always are: Monster Hunter Stories 3's allocator gives each thread its own
+    // arena and keeps a thread's slot only while its ThreadType looks alive, a stack size (+0x58) that is a non-zero
+    // multiple of 4 KB under 256 MB (main+0xf7a304). bionic's are 1 KB over (513 KB): every thread looked dead, the
+    // next one took its slot, two threads shared an arena and the heap broke. Start rounded up (past the guard), end
+    // up (the rest of the mapping is bionic's own thread data, readable).
+    {
+        const uintptr_t begin = (reinterpret_cast<uintptr_t>(stack) + 0xFFF) & ~uintptr_t{0xFFF};
+        const uintptr_t end = (reinterpret_cast<uintptr_t>(stack) + size + 0xFFF) & ~uintptr_t{0xFFF};
+        stack = reinterpret_cast<void*>(begin);
+        size = end > begin ? end - begin : 0x1000;
+    }
     static std::atomic<int> logged{0};
     if (logged++ < 4) printf("[os] pila de %p para el GC: %p +%zu KB (guarda %zu)\n", static_cast<void*>(type), stack, size / 1024, guard);
     auto* bytes = reinterpret_cast<uint8_t*>(type);
