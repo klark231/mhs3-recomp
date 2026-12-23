@@ -98,9 +98,18 @@ void nvnBufferFinalize(void* buffer) {
 
 void* nvnBufferMap(const void* buffer) {
     Buffer* b = g_buffers.get(buffer);
+    {  // DEPURACIÓN: every buffer the game maps (address, size, caller): the first 48
+        static std::atomic<int> told{0};
+        if (b && told.fetch_add(1) < 48)
+            NVN_LOG("nvnBufferMap: %p -> %p +%zu (pool %p +%lld) desde %p\n", buffer, static_cast<void*>(b->data), b->size, b->pool,
+                    static_cast<long long>(b->offset), __builtin_return_address(0));
+    }
     return b ? b->data : nullptr;
 }
-uint64_t nvnBufferGetAddress(const void* buffer) { return reinterpret_cast<uint64_t>(nvnBufferMap(buffer)); }
+uint64_t nvnBufferGetAddress(const void* buffer) {
+    Buffer* b = g_buffers.get(buffer);
+    return b ? reinterpret_cast<uint64_t>(b->data) : 0;
+}
 size_t nvnBufferGetSize(const void* buffer) {
     Buffer* b = g_buffers.get(buffer);
     return b ? b->size : 0;

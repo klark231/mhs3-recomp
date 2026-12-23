@@ -760,6 +760,12 @@ void nvnCommandBufferDrawArraysInstanced(void* cmd, int primitive, int first, in
 }
 void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, int count, uint64_t indices,
                                            int base_vertex, int base_instance, int instances) {
+    {  // DEPURACIÓN: who records the UI draws (the game's code calling this), the first 6
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 6)
+            NVN_LOG("sonda índices: DrawElementsInstanced llamado desde %p (lr), índices %#llx\n", __builtin_return_address(0),
+                    static_cast<unsigned long long>(indices));
+    }
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
 }
