@@ -13872,6 +13872,28 @@ void Executor::trace_draw(const cmd::Draw& d) {
         }
         NVN_LOG("F   índices (%#llx):%s first %d base_vertex %d\n", static_cast<unsigned long long>(d.index_address),
                 vals.c_str(), d.first, d.base_vertex);
+        // DEPURACIÓN (MH Stories 3, the GUI that jumps): where its first 4 vertices are (stream 0, xyz at +0), and the
+        // translation of the vertex stage's per-element matrix (ubo0, vec4 11)
+        const BufferRange& vb0 = st_.vertex_buffers[0];
+        if (d.index_type == 1 && vb0.address && !st_.streams.empty() && st_.streams[0].stride) {
+            std::string pos;
+            const uint32_t stride = st_.streams[0].stride;
+            for (int i = 0; i < std::min(d.count, 4); i++) {
+                const uint32_t ix = reinterpret_cast<const uint16_t*>(d.index_address)[i];
+                if (ix == 0xffff) continue;
+                const int64_t v = int64_t{d.base_vertex} + ix;
+                if (v < 0 || uint64_t(v + 1) * stride > vb0.size) continue;
+                const auto* f = reinterpret_cast<const float*>(vb0.address + uint64_t(v) * stride);
+                char b[64];
+                snprintf(b, sizeof b, " (%.1f,%.1f,%.1f)", f[0], f[1], f[2]);
+                pos += b;
+            }
+            const BufferRange& u = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+            float t[4] = {};
+            if (u.address && u.size >= 192) memcpy(t, reinterpret_cast<const void*>(u.address + 176), 16);
+            NVN_LOG("F   vértices:%s | ubo0 %#llx traslación %.1f %.1f %.1f %.1f\n", pos.c_str(),
+                    static_cast<unsigned long long>(u.address), t[0], t[1], t[2], t[3]);
+        }
     }
     // DEPURACIÓN (<datos>/NIER_VOLCAR_VB = huellas de pixel shader, "huella,huella"): los índices y los vértices que usa
     // el draw (de base_vertex + el menor índice al mayor, cada stream) a NieR-volcados/vb<draw>_s<k>.bin e ib<draw>.bin,

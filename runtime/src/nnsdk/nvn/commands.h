@@ -541,8 +541,8 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
 // the menus came out whole on most frames) or, with <data>/copia_gui_al_grabar, each draw's bytes when it is recorded
 // (0.26z5: most quads came out in the wrong place, its vertices not written yet when the draw is recorded).
 bool gui_copy_at_submit();
-// <data>/copia_gui_lista: 0.26z4's whole staging per list at submission (the slot's allocator then) instead of each draw's
-// bytes from the staging it was recorded with (0.26z7).
+// The whole staging per list (the default again in 0.26z10, copied by the replay when it reaches the list; see
+// gui_staging_fill) or, with <data>/copia_gui_por_draw, each draw's bytes from the staging it was recorded with (0.26z7-z9).
 bool gui_copy_whole_list();
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
 void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);

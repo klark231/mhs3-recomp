@@ -179,6 +179,26 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
         auto* ui = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[list->gui_update + 1]);
         if (!uv || !ui) continue;
         if (!read) read = true, ok = gui_staging(g);
+        // 0.26z10 (the default): the replay copies the staging as it is when it reaches the list, not as it was at
+        // submission: with the replay done inside the submission (<data>/sincrono) the GUI jumped just the same, so the
+        // geometry is not there yet when the list is submitted (the game fills it later, before the GPU would get there on
+        // the console). The whole capacity, the game may write past what it had used at submission.
+        // <data>/copia_gui_lista_envio: a copy taken at submission, as 0.26z4/z6.
+        static const bool live = !NVN_FLAG("copia_gui_lista_envio");
+        if (live) {
+            const uint8_t *vs = nullptr, *is = nullptr;
+            size_t vcap = 0, icap = 0;
+            if (!nvn::gui_staging_now(&vs, &vcap, &is, &icap)) continue;
+            uv->size = static_cast<uint32_t>(vcap), uv->data = vs;
+            ui->size = static_cast<uint32_t>(icap), ui->data = is;
+            static int told = 0;
+            if (told < 4) {
+                told++;
+                NVN_LOG("copia de la GUI al reproducirse: %zu bytes de vértices de %p y %zu de índices de %p\n", vcap,
+                        static_cast<const void*>(vs), icap, static_cast<const void*>(is));
+            }
+            continue;
+        }
         // Nothing to write (no staging, or empty): 0 bytes, which the replay's memcpy leaves as it is.
         const size_t vn = ok ? g.vn : 0, in = ok ? g.in : 0;
         list->gui_bytes.resize(vn + in);
@@ -455,8 +475,8 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
     return *vertices && *indices;
 }
 bool gui_copy_whole_list() {
-    static const bool whole = NVN_FLAG("copia_gui_lista");
-    return whole;
+    static const bool per_draw = NVN_FLAG("copia_gui_por_draw");  // 0.26z7-z9
+    return !per_draw;
 }
 bool gui_copy_at_submit() {
     static const bool at_record = NVN_FLAG("copia_gui_al_grabar");
