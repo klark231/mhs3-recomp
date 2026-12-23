@@ -1,0 +1,58 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -142,7 +142,7 @@
+         case 0xe24: case 0xc23: case 0x2bd:
+             uses_extended_uniform_bank |= extended_uniform(instruction.Bits(32, 8));
+             break;
+-        case 0xf60: case 0xf63: case 0xf66:
++        case 0xf60: case 0xf63: case 0xf66: case 0xf6c:
+             uses_extended_uniform_bank |= extended_uniform(instruction.Bits(40, 6));
+             break;
+         case 0x981:
+@@ -156,7 +156,7 @@
+             break;
+         default: break;
+         }
+-        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
++        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
+                              op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || (op == 0x81c && instruction.Bits(67, 1));
+     }
+     const bool uses_async_copy = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
+@@ -1376,6 +1376,37 @@
+             if (split_output) {
+                 for (u32 component = 0; component < channels; ++component) {
+                     const u32 target = component < 2 ? static_cast<u32>(dest) + component : second_dest + component - 2;
++                    emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) |
++                         (u64{250 + component} << 20));
++                }
++            }
++            break;
++        }
++        case 0xf6c: { // TXD through a handle in a uniform register (40..45): MH Stories 3's sprite and UI pixel shaders,
++            // which build their own gradients with SHFL/FSWZADD. Lowered as the bindless form of 0xb6c: the handle and the
++            // coordinates to R250.., then Maxwell's TXD.B. Bit 91 (not in NAK's TXD encoding) is set in every one seen and
++            // left aside.
++            const u32 coordinates = insn.Bits(24, 8), derivatives = insn.Bits(32, 8);
++            const u32 dimension = insn.Bits(61, 3), mask = insn.Bits(72, 4);
++            const u32 channels = std::popcount(mask), second_dest = insn.Bits(64, 8);
++            const u32 handle = uniform_register(insn.Bits(40, 6));
++            if ((insn.words[2] & ~(0xfffU | (3U << 26))) != 0x001e0000 || insn.Bits(46, 15) ||
++                (dimension != 1 && dimension != 5) || !mask || dest >= 248 || (channels > 1 && (dest & 1)) ||
++                (channels > 2 ? second_dest >= 248 || (channels == 4 && (second_dest & 1)) : second_dest != 255) ||
++                coordinates >= 248 || derivatives >= 247 || handle == ~0U)
++                return fail(index, "native uniform-handle gradient texture mode");
++            emit(0x5c98000000000000ULL | predicate | 250 | (u64{15} << 39) | (u64{handle} << 20));
++            for (u32 component = 0; component < (dimension == 5 ? 3U : 2U); ++component)
++                emit(0x5c98000000000000ULL | predicate | (251 + component) | (u64{15} << 39) |
++                     (u64{coordinates + component} << 20));
++            const bool split_output = channels > 2 && second_dest != dest + 2;
++            const u32 output = split_output ? 250U : static_cast<u32>(dest);
++            emit(0xde40000000000000ULL | predicate | output | (u64{250} << 8) | (u64{derivatives} << 20) |
++                 (u64{dimension == 5 ? 3U : 2U} << 28) | (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) |
++                 (u64{7} << 51));
++            if (split_output) {
++                for (u32 component = 0; component < channels; ++component) {
++                    const u32 target = component < 2 ? static_cast<u32>(dest) + component : second_dest + component - 2;
+                     emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) |
+                          (u64{250 + component} << 20));
+                 }
