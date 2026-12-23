@@ -1384,7 +1384,7 @@ static void scan_for_gui_pointers(uint64_t gpu_address) {
 }
 
 // DEPURACIÓN (probe_indices): the scan of every readable mapping for GUI-like indices, on its own thread.
-static void scan_for_gui_indices(uint64_t gpu_address) {
+[[maybe_unused]] static void scan_for_gui_indices(uint64_t gpu_address) {
     static const uint16_t two_quads[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
     const auto* pattern = reinterpret_cast<const uint8_t*>(two_quads);
     const size_t plen = sizeof two_quads;
@@ -1449,7 +1449,9 @@ void nvn::probe_indices(const char* when, uint64_t address, int type, int count,
     // 0 1 2 3 0xffff 4 5 6 7 (a strip of two quads, as the GUI draws) in every readable mapping and logs the hits.
     static std::atomic<int> recorded{0};
     const int nth = !strcmp(when, "grabado") ? recorded.fetch_add(1) : -1;
-    if (nth == 3000) std::thread(scan_for_gui_indices, address).detach();
+    // 0.26u: the index scan is done (a generic quad list, not the GUI's); only the pointer scan now, and earlier, so its
+    // record traps have time to fire before the run ends.
+    if (nth == 1500) std::thread(scan_for_gui_pointers, address).detach();
     // From the 3000th on (well after the pools' first fill), a write trap on the index page of every 50th draw that
     // still reads the restart value, 8 at most: whether anything at all writes the GUI's indices once the game runs.
     if (nth >= 3000 && nth % 50 == 0 && !NVN_FLAG("sin_trampa_indices")) {
