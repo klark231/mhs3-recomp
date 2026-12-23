@@ -1365,7 +1365,7 @@ static void scan_for_gui_indices(uint64_t gpu_address) {
                         }
                         NVN_LOG("busca índices de la GUI: alrededor de %#llx:%s\n", static_cast<unsigned long long>(where),
                                 around.c_str());
-                        if (hits == 1 || hits == 3) nnsdk::watch::debug_trap(where, 2);
+                        // (0.26n trapped these: the ring is reused by other code, it caught a -1.0f stamper at main+0x7872e4)
                     }
                     char tail[128];
                     snprintf(tail, sizeof tail, "%s", line);
