@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/watch.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 
@@ -745,6 +746,7 @@ void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) 
     record(cmd, cmd::Draw{primitive, -1, count, first, 0, 0, 0, 1});
 }
 void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count, uint64_t indices) {
+    nvn::probe_indices("grabado", indices, type, count, 0);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
@@ -758,6 +760,7 @@ void nvnCommandBufferDrawArraysInstanced(void* cmd, int primitive, int first, in
 }
 void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, int count, uint64_t indices,
                                            int base_vertex, int base_instance, int instances) {
+    nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
 }
 void nvnCommandBufferDispatchCompute(void* cmd, int x, int y, int z) { record(cmd, cmd::Dispatch{x, y, z}); }
@@ -1269,4 +1272,15 @@ void nvn::probe_indices(const char* when, uint64_t address, int type, int count,
     }
     NVN_LOG("sonda índices (%s): %#llx tipo %d n %d base %d:%s\n", when, static_cast<unsigned long long>(address), type,
             count, base_vertex, ok ? values.c_str() : " (no se puede leer)");
+    // Still the restart value when the game hands the draw over: a one-shot write trap on the page, so the next write
+    // there logs who writes it and when ("[trampa] escritura en ... desde pc ..."), or nothing if the game never does.
+    // At most 8 traps a run. <data>/sin_trampa_indices: none.
+    static std::atomic<int> traps{0};
+    uint32_t first = 0;
+    memcpy(&first, bytes, size);
+    const uint32_t restart = type == 0 ? 0xffu : type == 1 ? 0xffffu : 0xffffffffu;
+    if (ok && first == restart && !strcmp(when, "enviado") && !NVN_FLAG("sin_trampa_indices") && traps.fetch_add(1) < 8) {
+        NVN_LOG("sonda índices: trampa de escritura en la página de %#llx\n", static_cast<unsigned long long>(address));
+        nnsdk::watch::debug_trap(address, n * size);
+    }
 }
