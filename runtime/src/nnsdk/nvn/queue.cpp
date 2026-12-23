@@ -677,15 +677,28 @@ void mhs3_tdb_probe() {
         memcpy(&owner, e, 4), memcpy(&impl, e + 4, 4), memcpy(&enc, e + 8, 4);
         NVN_LOG("TDB: método %u: dueño %#x impl %#x valor %d (%#x); cabecera +0x60: %#llx\n", row, owner, impl, enc,
                 static_cast<uint32_t>(enc), static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(tdb + 0x60)));
-        const struct { const char* name; const uint8_t* base; } bases[] = {
-            {"main", main}, {"tdb", tdb}, {"fila", e}, {"valor", e + 8}, {"tabla", methods}};
-        for (const auto& b : bases) {
-            const uint8_t* at = b.base + enc;
-            if (at < main || at + 32 > main + 0x75c4de0) continue;
-            uint32_t w[8];
-            memcpy(w, at, sizeof w);
-            NVN_LOG("TDB:   desde %s: main+%#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", b.name,
-                    static_cast<unsigned long long>(at - main), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        // 0.26z26: the values are 8 apart for consecutive methods (0.26z25's log): offsets into a table of 8-byte
+        // pointers. Tried from every pointer of the header (they become pointers when the game sets the database up)
+        // and from the row: where the slot is in main, the pointer in it and, if that is in main's code, its first words.
+        auto in_main = [&](const uint8_t* q, size_t n) { return q >= main && q + n <= main + 0x8bc6000 + 0x39d4000; };
+        for (int k = -3; k < 18; k++) {
+            const uint8_t* base = k == -3 ? e : k == -2 ? e + 8 : k == -1 ? tdb : nullptr;
+            if (k >= 0) {
+                uint64_t h;
+                memcpy(&h, tdb + 0x60 + 8 * k, 8);
+                base = reinterpret_cast<const uint8_t*>(h);
+            }
+            const uint8_t* slot = base + enc;
+            if (!base || !in_main(slot, 8)) continue;
+            uint64_t fn;
+            memcpy(&fn, slot, 8);
+            const auto* f = reinterpret_cast<const uint8_t*>(fn);
+            uint32_t w[8] = {};
+            const bool code = f >= main && f + 32 <= main + 0x75c4de0;
+            if (code) memcpy(w, f, sizeof w);
+            NVN_LOG("TDB:   base %d: casilla main+%#llx -> %#llx%s%s %08x %08x %08x %08x %08x %08x %08x %08x\n", k,
+                    static_cast<unsigned long long>(slot - main), static_cast<unsigned long long>(code ? f - main : fn),
+                    code ? " (main+)" : "", code ? ":" : "", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
         }
     }
 }
@@ -1151,7 +1164,22 @@ int nvnSyncWait(const void* sync, uint64_t timeout_ns) {
         return kSyncAlreadySignaled;
     }
     const auto start = std::chrono::steady_clock::now();
-    const bool ok = wait(submit, timeout_ns);
+    bool ok = wait(submit, timeout_ns);
+    // MH Stories 3: the game waits for each frame's GPU work with a 15 s plazo and aborts when two such waits run out
+    // (main+0x2e7338: nvnSyncWait 15 s, then the Renderer::Delay watchdog at main+0x2e790c). On the Switch that only
+    // means a hung GPU; here a submit that translates big shaders and builds their pipelines (entering the world: four
+    // compute shaders of 100 000+ words, spirv-opt 3-4 s each, pipelines up to 1.5 s) runs past it with nothing wrong.
+    // So a long plazo (1 s or more) that runs out is waited again, up to 2 minutes in all, as the console's GPU would
+    // have got there; only then is it reported. <data>/plazo_juego: the game's plazo as it is.
+    if (!ok && timeout_ns >= 1'000'000'000ull && timeout_ns < (1ull << 62) && !NVN_FLAG("plazo_juego")) {
+        for (int extra = 0; !ok && extra < 8; extra++) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1) < 8)
+                NVN_LOG("nvnSyncWait: el envío %llu no acabó en %.0f s (traducciones y pipelines); se espera más (%d)\n",
+                        static_cast<unsigned long long>(submit), timeout_ns / 1e9, extra + 1);
+            ok = wait(submit, 15'000'000'000ull);
+        }
+    }
     if (ok && completion) nvn::note_thread_completion(submit);
     count_wait((std::chrono::steady_clock::now() - start).count(), !ok, timeout_ns);
     if (diag)
