@@ -1389,7 +1389,20 @@ void nvn::probe_indices(const char* when, uint64_t address, int type, int count,
     // the game may be writing them through another mapping of the same memory. The scan looks for the u16 sequence
     // 0 1 2 3 0xffff 4 5 6 7 (a strip of two quads, as the GUI draws) in every readable mapping and logs the hits.
     static std::atomic<int> recorded{0};
-    if (!strcmp(when, "grabado") && recorded.fetch_add(1) == 3000) std::thread(scan_for_gui_indices, address).detach();
+    const int nth = !strcmp(when, "grabado") ? recorded.fetch_add(1) : -1;
+    if (nth == 3000) std::thread(scan_for_gui_indices, address).detach();
+    // From the 3000th on (well after the pools' first fill), a write trap on the index page of every 50th draw that
+    // still reads the restart value, 8 at most: whether anything at all writes the GUI's indices once the game runs.
+    if (nth >= 3000 && nth % 50 == 0 && !NVN_FLAG("sin_trampa_indices")) {
+        static std::atomic<int> late{0};
+        uint16_t first16 = 0;
+        iovec l{&first16, 2}, r{reinterpret_cast<void*>(address), 2};
+        if (type == 1 && syscall(SYS_process_vm_readv, getpid(), &l, 1, &r, 1, 0) == 2 && first16 == 0xffff &&
+            late.fetch_add(1) < 8) {
+            NVN_LOG("sonda índices: trampa tardía (dibujo %d) en la página de %#llx\n", nth, static_cast<unsigned long long>(address));
+            nnsdk::watch::debug_trap(address, 2);
+        }
+    }
     // 24 of each stage: the same draws (the first of the run) are seen grabbed, submitted and replayed.
     static std::mutex m;
     static std::vector<std::pair<std::string, int>> counts;
