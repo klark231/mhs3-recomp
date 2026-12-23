@@ -1175,7 +1175,7 @@ void nvnCommandBufferUpdateUniformBuffer(void* cmd, uint64_t buffer, size_t buff
         size = buffer_size - static_cast<size_t>(offset);
     }
     void* copy = list->inline_data(size);
-    memcpy(copy, data, size);
+    if (!nvn::gui_constants(data, size, copy)) memcpy(copy, data, size);
     add(*list, cmd::UpdateBuffer{buffer + static_cast<uint64_t>(offset), static_cast<uint32_t>(size), copy});
 }
 void nvnCommandBufferClearTexture(void* cmd, const void* texture, const void* view, const CopyRegion* region,

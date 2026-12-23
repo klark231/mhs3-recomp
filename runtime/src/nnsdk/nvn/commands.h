@@ -552,6 +552,8 @@ bool gui_copy_at_submit();
 bool gui_copy_whole_list();
 // Resets of the GUI allocator so far (queue.cpp, mhs3_gui_frame_reset)
 uint64_t gui_epoch();
+// MH Stories 3: data in the GUI's constants staging → the kept frame's bytes into out (queue.cpp); false: not from there.
+bool gui_constants(const void* data, size_t size, void* out);
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
 void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);

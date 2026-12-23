@@ -179,7 +179,7 @@ bool gui_staging(GuiStaging& g) {
 uint8_t* gui_copy_buffer(size_t size);
 struct GuiFrame {
     uint64_t epoch = 0;
-    std::vector<uint8_t> v, i;
+    std::vector<uint8_t> v, i, c;  // vertices, indices, constants (+0x48)
 };
 std::mutex g_gui_frames_mutex;
 GuiFrame g_gui_frames[4];
@@ -206,7 +206,10 @@ void gui_rebase_list(nvn::CommandList* list, uint64_t gi, const uint8_t* is, siz
     }
 }
 void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
-    static const bool earlier = NVN_FLAG("gui_epoca_anterior");
+    // 0.26z13: the previous frame's copy by default (0.26z12's log: every list is recorded and submitted after the reset
+    // that starts the next frame's GUI, never before it; and in its trace the pieces of one bar got different
+    // translations, their constants taken from the staging being refilled). <data>/gui_epoca_actual: as 0.26z12.
+    static const bool earlier = !NVN_FLAG("gui_epoca_actual");
     const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
     size_t draws = 0, changed = 0, from_frame = 0, from_now = 0;
     for (const nvn::CommandList* c : lists) {
@@ -566,6 +569,10 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
         const size_t in = ibase && iused <= icap ? std::min<size_t>(iused, 0x40000) : 0;
         f.v.assign(vbase, vbase + vn);
         f.i.assign(ibase, ibase + in);
+        const auto* cbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x48);
+        const uint32_t cused = *reinterpret_cast<const uint32_t*>(alloc + 0x58), ccap = *reinterpret_cast<const uint32_t*>(alloc + 0x50);
+        const size_t cn = cbase && cused <= ccap ? std::min<size_t>(cused, 0x100000) : 0;
+        f.c.assign(cbase, cbase + cn);
     }
     g_gui_epoch.store(epoch, std::memory_order_release);
     static int told = 0;
@@ -577,6 +584,39 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
 }
 
 extern "C++" namespace nvn {
+// UpdateUniformBuffer (cmdbuf.cpp) with data from the GUI's constants staging: the same bytes from the frame kept at the
+// last reset (the one these draws belong to; the staging is already the next frame's). false: use data as it is.
+bool gui_constants(const void* data, size_t size, void* out) {
+    static const bool off = NVN_FLAG("gui_epoca_actual");
+    if (off || !data || !size) return false;
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return false;
+    const auto* cbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x48);
+    const uint32_t ccap = *reinterpret_cast<const uint32_t*>(alloc + 0x50);
+    const auto* p = static_cast<const uint8_t*>(data);
+    if (!cbase || p < cbase || p + size > cbase + ccap) {
+        static int told = 0;  // DEPURACIÓN: the GUI's 288-byte element constants coming from somewhere else
+        if (size == 288 && told < 4) {
+            told++;
+            NVN_LOG("GUI: UpdateUniformBuffer de 288 bytes desde %p, fuera del staging de constantes (%p, %u)\n", data,
+                    static_cast<const void*>(cbase), ccap);
+        }
+        return false;
+    }
+    const size_t off_in = size_t(p - cbase);
+    const uint64_t epoch = g_gui_epoch.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(g_gui_frames_mutex);
+    const GuiFrame& f = g_gui_frames[epoch % 4];
+    if (f.epoch != epoch || off_in + size > f.c.size()) return false;
+    memcpy(out, f.c.data() + off_in, size);
+    static int told = 0;
+    if (told < 4) {
+        told++;
+        NVN_LOG("GUI: constantes (+%#zx, %zu bytes) del frame %llu guardado\n", off_in, size, static_cast<unsigned long long>(epoch));
+    }
+    return true;
+}
 uint64_t gui_epoch() { return g_gui_epoch.load(std::memory_order_acquire); }
 bool gui_buffers(uint64_t* vertices, uint64_t* indices) {
     *vertices = g_gui_vb.load(std::memory_order_relaxed);
