@@ -908,10 +908,13 @@ Nvn2ComputeC0 nvn2_compute_c0(const uint8_t* control) {
     if (!control || control[0x56] != 5) return l;
     const uint32_t push = (control[0xa9] * 4u + 0xf) & ~0xfu, pushed = (control[0xaa] * 4u + 0xf) & ~0xfu;
     l.valid = true;
-    // 0xb4 counts the texture handles (0xb3 is 0 in every MH Stories 3 compute; 0xb6 counts the images after them):
-    // 064ff972e365dc66 has 0xb4 = 2 with its textures at hb, hb + 8 and its image at hb + 16. Reading 0xb3 left the NVN2
-    // texture table empty, so no compute texture resolved and every one sampled zero (the black grading LUT).
-    l.ubos = control[0xb1], l.ssbos = control[0xb2], l.textures = control[0xb4];
+    // The handles after the buffer entries, 8 bytes each: 0xb3 combined textures, 0xb4 separate textures, 0xb5 separate
+    // samplers, then the images (as Ounce2NX's AMapC0, checked there on Donkey Kong Bananza's 205 compute shaders and Star
+    // Fox's 32 + 13 + 5). MH Stories 3 binds separate textures only (0xb3 = 0): 064ff972e365dc66 has 0xb4 = 2, its
+    // textures at hb and hb + 8 and its image at hb + 16. Sizing the table from 0xb3 alone left it empty, so no compute
+    // texture resolved and every one sampled zero (the black grading LUT).
+    l.ubos = control[0xb1], l.ssbos = control[0xb2], l.textures = control[0xb3];
+    l.separate_textures = control[0xb4], l.separate_samplers = control[0xb5];
     l.pb = 0x10 + push;
     l.ub = l.pb + pushed;
     l.sb = l.ub + 0x10 * l.ubos;
@@ -1186,7 +1189,7 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         for (size_t k = 0; k < std::size(out.constant_buffer_used) && k < info.constant_buffer_used_sizes.size(); k++)
             out.constant_buffer_used[k] = info.constant_buffer_used_sizes[k];
         if (const Nvn2ComputeC0 l = nvn2_compute_c0(options.nvn2_control); l.valid) {
-            const uint32_t c0[8] = {1, l.pb, l.ub, l.sb, l.hb, l.ubos, l.ssbos, l.textures};
+            const uint32_t c0[10] = {1, l.pb, l.ub, l.sb, l.hb, l.ubos, l.ssbos, l.textures, l.separate_textures, l.separate_samplers};
             std::memcpy(out.nvn2_c0, c0, sizeof c0);
         }
         for (size_t k = 0; k < 32; k++) {

@@ -79,7 +79,7 @@ struct Translated {
     uint32_t constant_buffer_used[32] = {};  // bytes leídos de cada banco (0 si no se usa); 24..29: push constants de NVN2
     // NVN2 compute: c0 is laid out per shader (Nvn2ComputeC0): {1, pb, ub, sb, hb, uniform entries, storage entries,
     // texture handles}; zero when not an NVN2 compute shader. The executor fills its c0 so. Va en la caché de SPIR-V.
-    uint32_t nvn2_c0[8] = {};
+    uint32_t nvn2_c0[10] = {};  // {valid, pb, ub, sb, hb, ubos, ssbos, combined textures, separate textures, separate samplers}
     uint64_t input_generics = 0;   // atributos genéricos que lee (vertex: entradas)
     uint64_t output_generics = 0;  // atributos genéricos que escribe (para la etapa siguiente)
     uint32_t color_outputs = 0;    // fragment: salidas de color escritas (bit por RT)
@@ -311,7 +311,8 @@ constexpr uint32_t kNvn2ComputeUniformTable = 0x10;
 struct Nvn2ComputeC0 {
     bool valid = false;
     uint32_t pb = 0x10, ub = 0x10, sb = 0x10, hb = 0x10;
-    uint32_t ubos = 0, ssbos = 0, textures = 0;
+    uint32_t ubos = 0, ssbos = 0, textures = 0;  // textures: the combined handles at hb
+    uint32_t separate_textures = 0, separate_samplers = 0;  // after them, in that order (then the images)
 };
 Nvn2ComputeC0 nvn2_compute_c0(const uint8_t* control);
 // NVN2 push constants: the graphics blocks (0 shared, 1 + stage index each stage's own) are banks 24 + block; compute's

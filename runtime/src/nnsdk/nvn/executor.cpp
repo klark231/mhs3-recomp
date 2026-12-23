@@ -11749,23 +11749,27 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
                            r.cbuf_offset < kComputeImageHandleBase && (r.cbuf_offset - kLowTextureHandleBase) % 8 == 0;
     // NVN2 compute: the shader's own texture handle table in c0 (Translated::nvn2_c0, at hb: 8 bytes a slot).
     const uint32_t* nvn2 = s == Stage::Compute && st_.compute ? st_.compute->shader.nvn2_c0 : nullptr;
+    // Combined handles at hb (slot k: BindTexture k), then the separate textures (BindSeparateTexture k).
     const bool nvn2_table = nvn2 && nvn2[0] && r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= nvn2[4] &&
-                            r.cbuf_offset < nvn2[4] + 8 * nvn2[7] && (r.cbuf_offset - nvn2[4]) % 8 == 0;
+                            r.cbuf_offset < nvn2[4] + 8 * (nvn2[7] + nvn2[8]) && (r.cbuf_offset - nvn2[4]) % 8 == 0;
+    const bool nvn2_separate = nvn2_table && r.cbuf_offset >= nvn2[4] + 8 * nvn2[7];
     if (!nvn2_table && (!bank_ok || (r.cbuf_offset < kTextureHandleBase && !low_table))) return false;
     static int logged31 = 0;  // DEPURACIÓN: ranuras altas
     if (!nvn2_table && !low_table && (r.cbuf_offset - kTextureHandleBase) / 8 >= 24 && nvn::first_times(logged31, 10))
         NVN_LOG("textura en c%u[0x%x] (%s), ranura %u: %s\n", r.cbuf_index, r.cbuf_offset, nvnshader::stage_name(s),
                 (r.cbuf_offset - kTextureHandleBase) / 8,
                 st_.bindings[static_cast<int>(s)].textures[std::min<uint32_t>((r.cbuf_offset - kTextureHandleBase) / 8, kMaxTextures - 1)] ? "enlazada" : "vacía");
-    uint32_t index = nvn2_table ? (r.cbuf_offset - nvn2[4]) / 8
+    uint32_t index = nvn2_table ? (r.cbuf_offset - nvn2[4]) / 8 - (nvn2_separate ? nvn2[7] : 0)
                                 : (r.cbuf_offset - (low_table ? kLowTextureHandleBase : kTextureHandleBase)) / 8;
     if (index >= kMaxTextures) return false;
     const StageBindings& b = st_.bindings[static_cast<int>(s)];
     // La tabla de cada sitio (StageBindings::combined_textures); si en la suya no hay nada, la otra, como cuando eran una.
     const uint64_t separate = b.textures[index], combined_handle = separate_tables_ ? b.combined_textures[index] : 0;
-    const bool from_combined = low_table ? combined_handle != 0 : !separate && combined_handle;
+    const bool from_combined = nvn2_table ? !nvn2_separate && (combined_handle || !separate)
+                               : low_table ? combined_handle != 0 : !separate && combined_handle;
     uint64_t handle = from_combined ? combined_handle : separate;
-    const bool combined = from_combined || b.combined[index];
+    if (nvn2_table && from_combined && !combined_handle) handle = separate;  // separate_tables_ off: one table
+    const bool combined = nvn2_table ? !nvn2_separate : from_combined || b.combined[index];
     if (low_table) {  // qué sale de ahí (para comprobar en la Flip que son los iconos), unas pocas veces
         static int logged_low = 0;
         if (nvn::first_times(logged_low, 24)) {
@@ -11802,6 +11806,11 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
     uint32_t sampler_slot = index;
     if (r.has_secondary && r.secondary_cbuf_offset >= kSamplerHandleBase)
         sampler_slot = std::min<uint32_t>((r.secondary_cbuf_offset - kSamplerHandleBase) / 8, kMaxTextures - 1);
+    if (nvn2_separate && r.has_secondary && r.secondary_cbuf_index == kComputeDriverBank) {  // NVN2: its sampler table
+        const uint32_t sbase = nvn2[4] + 8 * (nvn2[7] + nvn2[8]);
+        if (r.secondary_cbuf_offset >= sbase && r.secondary_cbuf_offset < sbase + 8 * nvn2[9])
+            sampler_slot = std::min<uint32_t>((r.secondary_cbuf_offset - sbase) / 8, kMaxTextures - 1);
+    }
     uint32_t sampler_id = combined ? handle_sampler_id(handle) : static_cast<uint32_t>(b.samplers[sampler_slot]);
     // El shader ORea un sampler fijo al handle que lee de c2 (TEX.B con handle | 0x10c00000: el 268 de comparación de las
     // sombras, el 267 del volumen de sondas y del cubemap…; Eden lo perdía, ver handle_or). La GPU usa ese (los 12 bits de
@@ -12084,7 +12093,12 @@ void Executor::fill_nvn2_compute_c0(const ProgramStage& cs, uint8_t* driver, siz
         put(sbase + 16 * k + 8, &ssize, 4);
         put(sbase + 16 * k + 12, &zero, 4);
     }
-    for (uint32_t k = 0; k < textures && k < static_cast<uint32_t>(kMaxTextures); k++) put(hb + 8 * k, &b.textures[k], 8);
+    // Handles: combined (the low table when it is kept apart), separate textures, separate samplers.
+    for (uint32_t k = 0; k < textures && k < static_cast<uint32_t>(kMaxTextures); k++)
+        put(hb + 8 * k, b.combined_textures[k] ? &b.combined_textures[k] : &b.textures[k], 8);
+    const uint32_t separate = l[8], samplers = l[9], st = hb + 8 * textures, sm = st + 8 * separate;
+    for (uint32_t k = 0; k < separate && k < static_cast<uint32_t>(kMaxTextures); k++) put(st + 8 * k, &b.textures[k], 8);
+    for (uint32_t k = 0; k < samplers && k < static_cast<uint32_t>(kMaxTextures); k++) put(sm + 8 * k, &b.samplers[k], 8);
 }
 
 bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp) {
