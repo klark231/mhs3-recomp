@@ -769,8 +769,7 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
         CommandList::GuiDraw g{static_cast<uint32_t>(list->commands.size()), vs, is, static_cast<uint32_t>(vcap),
                                static_cast<uint32_t>(icap), gv, gi, static_cast<uint32_t>(indices - gi), count, base_vertex};
         list->gui_draws.push_back(g);
-        add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
-        add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+        for (uint32_t k = 0; k < CommandList::kGuiSlots; k++) add(*list, cmd::UpdateBuffer{0, 0, nullptr});
         return;
     }
     if (nvn::gui_copy_at_submit()) {
@@ -1598,7 +1597,9 @@ static void scan_for_gui_owners() {
 
 // DEPURACIÓN: see commands.h.
 void nvn::probe_indices(const char* when, uint64_t address, int type, int count, int base_vertex) {
-    static const bool off = NVN_FLAG("sin_sonda_indices");
+    // 0.26z9: off unless <data>/sonda_indices (its write traps fired on the replay's GUI copies, and the scans and logs are
+    // done with).
+    static const bool off = !NVN_FLAG("sonda_indices");
     if (off || !address || type < 0 || type > 2) return;
     // Once, at the 3000th recorded indexed draw: where in the whole process do GUI-like indices live? The GUI's index
     // buffers stay 0xffff at their GPU address and no CPU write ever reaches that page (the write trap never fires), so

@@ -195,64 +195,128 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
 }
 // 0.26z7: each GUI draw's indices, and the vertices they name, from the staging it was recorded with, read now (the
 // vertices are written after the draws are recorded: 0.26z5), into its own UpdateBuffer pair.
+// The GUI's copies of a submission (vertices, indices, uniform buffers): one buffer per submission, the last 32 kept (the
+// replay of a submission runs before the game is 32 submissions further on: nvnWindowAcquireTexture waits for it).
+std::mutex g_gui_copies_mutex;
+std::vector<std::vector<uint8_t>> g_gui_copies(32);
+size_t g_gui_copy_next = 0;
+uint8_t* gui_copy_buffer(size_t size) {
+    std::lock_guard<std::mutex> lock(g_gui_copies_mutex);
+    std::vector<uint8_t>& b = g_gui_copies[g_gui_copy_next++ % g_gui_copies.size()];
+    b.resize(std::max<size_t>(size, 1));
+    return b.data();
+}
+bool gui_copy_memory(uint64_t address) {
+    std::lock_guard<std::mutex> lock(g_gui_copies_mutex);
+    for (const std::vector<uint8_t>& b : g_gui_copies)
+        if (!b.empty() && address >= reinterpret_cast<uint64_t>(b.data()) && address < reinterpret_cast<uint64_t>(b.data()) + b.size())
+            return true;
+    return false;
+}
 void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
-    const uint8_t *now_v = nullptr, *now_i = nullptr;
-    size_t now_vcap = 0, now_icap = 0;
-    const bool have_now = nvn::gui_staging_now(&now_v, &now_vcap, &now_i, &now_icap);
-    size_t draws = 0, other = 0;
+    static const bool ubos = !NVN_FLAG("sin_ubo_gui");
+    size_t draws = 0, ubo_copies = 0, ubo_skipped = 0;
+    // The ranges the submission's own UpdateUniformBuffers write (the replay writes those in order): not taken here.
+    // Ours (data in a list's gui_bytes) don't count.
+    std::vector<std::pair<uint64_t, uint64_t>> updated;
+    for (const nvn::CommandList* c : lists)
+        for (const nvn::Command& cmd : c->commands)
+            if (const auto* u = std::get_if<nvn::cmd::UpdateBuffer>(&cmd);
+                u && u->size && u->data && !gui_copy_memory(reinterpret_cast<uint64_t>(u->data)))
+                updated.emplace_back(u->address, u->address + u->size);
     for (const nvn::CommandList* c : lists) {
         if (c->gui_draws.empty()) continue;
         auto* list = const_cast<nvn::CommandList*>(c);  // ours: the game's handle is the pointer to the list
-        // First the sizes (gui_bytes must not move once the commands point into it), then the bytes.
-        struct Range {
-            size_t first = 0, vbytes = 0, ibytes = 0;
-            bool ok = false;
+        // First what goes where (gui_bytes must not move once the commands point into it), then the bytes.
+        struct Copy {
+            uint32_t cmd;        // the slot it fills
+            const uint8_t* src;
+            uint64_t dst;        // UpdateBuffer: where the replay writes; 0 for a uniform buffer (rebound to the copy)
+            size_t size;
+            int stage = -1, index = -1;  // uniform buffer: the binding the slot rebinds to the copy
         };
-        std::vector<Range> ranges(list->gui_draws.size());
-        size_t total = 0;
-        for (size_t k = 0; k < list->gui_draws.size(); k++) {
-            const nvn::CommandList::GuiDraw& g = list->gui_draws[k];
-            Range& r = ranges[k];
+        std::vector<Copy> copies;
+        // 0.26z9: the uniform buffers bound to each GUI draw, as they are now. The game writes them with the CPU before
+        // submitting; the replay, later and on its own thread, read whatever the next frame had put there by then (the
+        // per-element matrices: the GUI jumped). The copy is not written back into the game's memory (the replay would
+        // then overwrite the next frame's values with these): the draw's binding is pointed at the copy (a
+        // BindUniformBuffers in its slot). Not the ranges an UpdateUniformBuffer of the submission writes (the replay
+        // writes those itself, in order). Bindings to an earlier copy of ours (the list submitted again) don't count.
+        nvn::BufferRange bound[6][16] = {};
+        size_t next = 0;
+        const size_t n_cmds = list->commands.size();
+        for (size_t at = 0; at < n_cmds && next < list->gui_draws.size(); at++) {
+            const nvn::Command& cmd = list->commands[at];
+            if (const auto* b = std::get_if<nvn::cmd::BindUniformBuffers>(&cmd)) {
+                for (size_t k = 0; k < b->ranges.size(); k++)
+                    if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + k < 16 && !gui_copy_memory(b->ranges[k].address))
+                        bound[b->stage][b->first + k] = b->ranges[k];
+                continue;
+            }
+            const nvn::CommandList::GuiDraw& g = list->gui_draws[next];
+            if (at < g.cmd) continue;
+            if (at != g.cmd) {  // (past it: the list changed under us)
+                next++;
+                continue;
+            }
+            next++;
             const size_t ibytes = size_t(g.count) * 2;
-            if (g.cmd + 1 >= list->commands.size() || g.ioff + ibytes > g.icap) continue;
+            const uint32_t slots = nvn::CommandList::kGuiSlots;
+            if (g.cmd + slots > n_cmds || g.ioff + ibytes > g.icap) continue;
+            draws++;
             const auto* idx = reinterpret_cast<const uint16_t*>(g.ibase + g.ioff);
             uint32_t lo = 0xffff, hi = 0;
             for (int i = 0; i < g.count; i++)
                 if (idx[i] != 0xffff) lo = std::min<uint32_t>(lo, idx[i]), hi = std::max<uint32_t>(hi, idx[i]);
-            r.ibytes = ibytes;
             if (lo <= hi) {
                 const int64_t first = int64_t{g.base_vertex} + lo, last = int64_t{g.base_vertex} + hi;
-                if (first >= 0 && (last + 1) * 20 <= int64_t{g.vcap}) r.first = size_t(first), r.vbytes = size_t(last - first + 1) * 20;
+                if (first >= 0 && (last + 1) * 20 <= int64_t{g.vcap})
+                    copies.push_back({g.cmd, g.vbase + first * 20, g.gv + uint64_t(first) * 20, size_t(last - first + 1) * 20});
             }
-            r.ok = true;
-            total += ((r.vbytes + 15) & ~size_t{15}) + ((r.ibytes + 15) & ~size_t{15});
-            draws++;
-            other += have_now && g.vbase != now_v;
+            copies.push_back({g.cmd + 1, g.ibase + g.ioff, g.gi + g.ioff, ibytes});
+            if (!ubos) continue;
+            uint32_t slot = g.cmd + 2;
+            std::vector<std::pair<uint64_t, uint64_t>> taken;
+            for (int st = 0; st < 6 && slot < g.cmd + slots; st++)
+                for (int k = 0; k < 16 && slot < g.cmd + slots; k++) {
+                    const nvn::BufferRange& r = bound[st][k];
+                    if (!r.address || !r.size || r.size > 0x10000) continue;
+                    const uint64_t a = r.address, e = r.address + r.size;
+                    bool skip = false;
+                    for (const auto& [ua, ue] : updated) skip = skip || (a < ue && ua < e);
+                    for (const auto& [ta, te] : taken) skip = skip || (a >= ta && e <= te);  // the same range twice
+                    if (skip) {
+                        ubo_skipped++;
+                        continue;
+                    }
+                    taken.emplace_back(a, e);
+                    copies.push_back({slot++, reinterpret_cast<const uint8_t*>(a), 0, size_t(r.size), st, k});
+                    ubo_copies++;
+                }
         }
-        list->gui_bytes.resize(total);
-        size_t at = 0;
-        for (size_t k = 0; k < list->gui_draws.size(); k++) {
-            const nvn::CommandList::GuiDraw& g = list->gui_draws[k];
-            const Range& r = ranges[k];
-            if (!r.ok) continue;
-            auto* uv = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[g.cmd]);
-            auto* ui = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[g.cmd + 1]);
-            if (!uv || !ui) continue;
-            uint8_t* vdst = list->gui_bytes.data() + at;
-            if (r.vbytes) memcpy(vdst, g.vbase + r.first * 20, r.vbytes);
-            at += (r.vbytes + 15) & ~size_t{15};
-            uint8_t* idst = list->gui_bytes.data() + at;
-            memcpy(idst, g.ibase + g.ioff, r.ibytes);
-            at += (r.ibytes + 15) & ~size_t{15};
-            uv->address = g.gv + r.first * 20, uv->size = static_cast<uint32_t>(r.vbytes), uv->data = vdst;
-            ui->address = g.gi + g.ioff, ui->size = static_cast<uint32_t>(r.ibytes), ui->data = idst;
+        size_t total = 0;
+        for (const Copy& k : copies) total += (k.size + 255) & ~size_t{255};  // (uniform buffers: 256-byte aligned)
+        uint8_t* bytes = gui_copy_buffer(total);
+        size_t pos = 0;
+        for (const Copy& k : copies) {
+            uint8_t* dst = bytes + pos;
+            memcpy(dst, k.src, k.size);
+            pos += (k.size + 255) & ~size_t{255};
+            nvn::Command& slot = list->commands[k.cmd];
+            if (k.stage < 0) {
+                slot = nvn::cmd::UpdateBuffer{k.dst, static_cast<uint32_t>(k.size), dst};
+            } else {
+                const nvn::BufferRange range{reinterpret_cast<uint64_t>(dst), k.size};
+                slot = nvn::cmd::BindUniformBuffers{k.stage, k.index,
+                                                    nvn::SmallVector<nvn::BufferRange, 6>(&range, 1, [](size_t) -> void* { return nullptr; })};
+            }
         }
     }
     static int told = 0;
     if (draws && told < 12) {
         told++;
-        NVN_LOG("GUI por draw: %zu draws en el envío, %zu con otro staging que el del asignador de ahora (%p)\n", draws, other,
-                static_cast<const void*>(now_v));
+        NVN_LOG("GUI por draw: %zu draws en el envío, %zu copias de sus uniform buffers (%zu que la lista escribe ella)\n", draws,
+                ubo_copies, ubo_skipped);
     }
 }
 // DEPURACIÓN (0.26z8): the GUI draws still jump with the right geometry, so their constants are suspect: the allocator
@@ -268,11 +332,11 @@ void gui_ubo_diag(const std::vector<const nvn::CommandList*>& lists) {
             if (const auto* d = std::get_if<nvn::cmd::Draw>(&c); d && d->index_type == 1 && d->index_address >= gi &&
                                                                   d->index_address < gi + 0x40000)
                 gui_draws++;
-    if (gui_draws < 8) return;
-    // The first two such submissions, and two later ones (the menus, when they jump)
+    if (!gui_draws) return;
+    // The 150th to 159th submissions with GUI draws (the menus by then), 10 draws in all
     seen++;
-    if (!(seen <= 2 || seen == 120 || seen == 121) || logged >= 4) return;
-    logged++, submissions++;
+    if (seen < 150 || logged >= 10) return;
+    submissions++;
     const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
     const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
     if (!alloc) return;
@@ -294,8 +358,8 @@ void gui_ubo_diag(const std::vector<const nvn::CommandList*>& lists) {
                 continue;
             }
             const auto* d = std::get_if<nvn::cmd::Draw>(&c);
-            if (!d || d->index_type != 1 || d->index_address < gi || d->index_address >= gi + 0x40000 || shown >= 10) continue;
-            shown++;
+            if (!d || d->index_type != 1 || d->index_address < gi || d->index_address >= gi + 0x40000 || logged >= 10) continue;
+            shown++, logged++;
             for (int st = 0; st < 6; st++)
                 for (int k = 0; k < 16; k++) {
                     const nvn::BufferRange& r = ubo[st][k];

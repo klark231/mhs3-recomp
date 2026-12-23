@@ -109,13 +109,13 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
                 sparse ? "virtual" : reserved ? "sin memoria del juego" : (b->flags & nvn::kPoolFlagPhysical) ? "físico" : "",
                 b->size >> 10, b->flags,
                 static_cast<void*>(storage), reserved && b->storage ? " (la del juego no se usa)" : "");
-    {  // DEPURACIÓN (MH Stories 3): the GUI's index (0x680f3be200 on) and vertex (0x680d500000 on) buffers, the same
+    {  // DEPURACIÓN (MH Stories 3; only with <data>/trampa_gui since 0.26z9): the GUI's index (0x680f3be200 on) and vertex (0x680d500000 on) buffers, the same
        // addresses every run, read as 0xffff and zeros and no write to them was ever seen after the first draw. Write
        // traps from the moment their pools exist: whoever fills them (with 0xffff, and later, or never, with geometry).
         static const uintptr_t watched[] = {0x680f3be000, 0x680f3bf000, 0x680f3c0000, 0x680d500000, 0x680d501000, 0x680d50a000};
         const uintptr_t lo = reinterpret_cast<uintptr_t>(storage), hi = lo + b->size;
         for (uintptr_t a : watched)
-            if (storage && !reserved && a >= lo && a < hi && !NVN_FLAG("sin_trampa_gui")) {
+            if (storage && !reserved && a >= lo && a < hi && NVN_FLAG("trampa_gui")) {
                 NVN_LOG("trampa GUI: página %#lx del pool %p (+0x%lx)\n", static_cast<unsigned long>(a), pool,
                         static_cast<unsigned long>(a - lo));
                 nnsdk::watch::debug_trap(a, 8);

@@ -375,7 +375,7 @@ struct CommandList {
     int gui_update = -1;
     std::vector<uint8_t> gui_bytes;
     // 0.26z7 (the default): each GUI draw, with the staging it was built in (the allocator's buffers when the draw is
-    // recorded) and two UpdateBuffer commands before it (at cmd and cmd + 1: vertices, indices) that the submission fills
+    // recorded) and kGuiSlots UpdateBuffer commands before it (cmd: vertices, cmd + 1: indices, then its uniform buffers) that the submission fills
     // from that staging, read then (queue.cpp, gui_fill_draws).
     struct GuiDraw {
         uint32_t cmd;
@@ -387,6 +387,8 @@ struct CommandList {
         int count, base_vertex;
     };
     std::vector<GuiDraw> gui_draws;
+    // UpdateBuffer commands before each GUI draw: vertices, indices, and up to 8 of its uniform buffers (0.26z9).
+    static constexpr uint32_t kGuiSlots = 10;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
     // la única con flags IMAGE a secas): al enviarla, la cola se reproduce y se espera a la GPU ahí mismo, para que la
     // devolución (Executor::readback_1x1_targets) esté en la memoria del juego antes de que la lea.
