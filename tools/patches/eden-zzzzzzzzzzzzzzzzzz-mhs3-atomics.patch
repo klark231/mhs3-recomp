@@ -1,0 +1,154 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -1632,24 +1632,25 @@
+         case 0x98e: { // RED.E.ADD/MAX.STRONG.GPU U32; uniform pointers support ADD.
+             u32 address = insn.Bits(24, 8);
+             // A register address may carry a byte offset: 24 bits signed natively, Maxwell RED keeps
+-            // 20 (bits 28-47), as for ATOMG.
+-            s32 offset = 0;
+-            if ((insn.words[2] & ~0xffU) == 0x0c10e100 && address == 255 &&
+-                insn.Bits(40, 24) == 0 && insn.Bits(64, 8) < 63 - 1 && !(insn.Bits(64, 8) & 1)) {
++            // 20 (bits 28-47), as for ATOMG. MH Stories 3: a uniform pointer with an offset too, any operation
++            // (87..89) and S32 (73..75 = 1, Maxwell's size at 20..22), e.g. RED.E.MAX.S32 [UR6+0x28].
++            const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
++            const u32 type = insn.Bits(73, 3);
++            const u32 mode = insn.words[2] & ~0x03800000U & ~(0x7U << 9);
++            if (offset < -(1 << 19) || offset >= (1 << 19) || type > 1)
++                return fail(index, "native global reduction mode");
++            if ((mode & ~0xffU) == 0x0c10e100 && address == 255 && insn.Bits(64, 8) < 63 - 1 &&
++                !(insn.Bits(64, 8) & 1)) {
+                 const u32 uniform = uniform_register(insn.Bits(64, 8));
+                 for (u32 word = 0; word < 2; ++word)
+                     emit(0x5c98000000000000ULL | predicate | (250 + word) |
+                          (u64{uniform + word} << 20) | (u64{15} << 39));
+                 address = 250;
+-            } else {
+-                offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
+-                if ((insn.words[2] & ~0x03800000U) != 0x0010e100 || // bits 87-89 pick ADD/MIN/MAX/INC/DEC/AND/OR/XOR
+-                    offset < -(1 << 19) || offset >= (1 << 19) || (address & 1)) {
+-                    return fail(index, "native global reduction mode");
+-                }
++            } else if (mode != 0x0010e100 || (address & 1)) { // bits 87-89 pick ADD/MIN/MAX/INC/DEC/AND/OR/XOR
++                return fail(index, "native global reduction mode");
+             }
+             emit(0xebf8000000000000ULL | predicate | insn.Bits(32, 8) |
+-                (u64{address} << 8) | (u64{insn.Bits(87, 3)} << 23) |
++                (u64{address} << 8) | (u64{type} << 20) | (u64{insn.Bits(87, 3)} << 23) |
+                 (u64{static_cast<u32>(offset) & 0xfffffU} << 28) | (u64{1} << 48));
+             break;
+         }
+@@ -1754,24 +1755,50 @@
+             // SM70 encoding: address 24..31 with the .E bit at 72, data 32..39, immediate offset 40..63,
+             // type 73..75, ordering 76..79, no predicate output (81..83 = PT), operation 87..90 and no
+             // uniform-register addressing (bit 91). Only a zero offset and the captured ADD U32 form pass.
++            // MH Stories 3: also with a byte offset (Maxwell keeps 20 bits signed at 28), any of ADD..EXCH (87..90, the
++            // numbering of Maxwell's ATOM, bits 52..55) and S32 (73..75 = 1, Maxwell's size at 49..51).
+             const u32 address = insn.Bits(24, 8), data = insn.Bits(32, 8);
+-            if (address >= 254 || (address & 1) || data == 255 || insn.Bits(40, 24) ||
+-                insn.words[2] != 0x001ee100)
++            const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
++            const u32 operation = insn.Bits(87, 4), type = insn.Bits(73, 3);
++            if (address >= 254 || (address & 1) || offset < -(1 << 19) || offset >= (1 << 19) || operation > 8 ||
++                type > 1 || (insn.words[2] & ~(0xfU << 23) & ~(0x7U << 9)) != 0x001ee100)
+                 return fail(index, "native global register atomic mode");
+-            emit(0xed00000000000000ULL | predicate | dest | (u64{address} << 8) |
+-                (u64{data} << 20) | (u64{1} << 48));
++            emit(0xed00000000000000ULL | predicate | dest | (u64{address} << 8) | (u64{data} << 20) |
++                (u64{static_cast<u32>(offset) & 0xfffffU} << 28) | (u64{1} << 48) | (u64{type} << 49) |
++                (u64{operation} << 52));
++            break;
++        }
++        case 0x3a9: { // ATOMG.E.CAS.STRONG.GPU 32 through a register address pair (MH Stories 3): compare in Rb (32..39), new
++                      // value in Rc (64..71), byte offset 40..63. Maxwell's ATOM (cas) takes the new value from the register
++                      // after the compare one: moved to R250/R251 when they aren't a pair.
++            const u32 address = insn.Bits(24, 8);
++            u32 compare = insn.Bits(32, 8);
++            const u32 swap = insn.Bits(64, 8);
++            const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
++            if (address >= 254 || (address & 1) || offset < -(1 << 19) || offset >= (1 << 19) || insn.Bits(73, 3) > 1 ||
++                (insn.words[2] & ~0xffU & ~(0x7U << 9)) != 0x001ee100)
++                return fail(index, "native global compare and swap mode");
++            if (swap != compare + 1 || compare >= 254) {
++                emit(0x5c98000000000000ULL | predicate | 250 | (u64{compare} << 20) | (u64{15} << 39));
++                emit(0x5c98000000000000ULL | predicate | 251 | (u64{swap} << 20) | (u64{15} << 39));
++                compare = 250;
++            }
++            emit(0xeef0000000000000ULL | predicate | dest | (u64{address} << 8) | (u64{compare} << 20) |
++                 (u64{static_cast<u32>(offset) & 0xfffffU} << 28) | (u64{1} << 48));
+             break;
+         }
+         case 0x9a8: { // ATOMG.E.ADD.STRONG.GPU U32 through a uniform pointer plus a byte offset.
+             const u32 address = uniform_register(insn.Bits(64, 6));
+             // The native offset is 24 bits signed; Maxwell ATOM keeps 20 (bits 28-47).
++            // MH Stories 3: any of ADD..EXCH (ATOMG.E.OR with RZ is its atomic load) and S32, as for the register form.
+             const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
+-            if (insn.Bits(24, 8) != 255 || offset < -(1 << 19) || offset >= (1 << 19) ||
+-                (insn.words[2] & ~0x3fU) != 0x081ee140 || address == ~0U || (address & 1))
++            const u32 operation = insn.Bits(87, 4), type = insn.Bits(73, 3);
++            if (insn.Bits(24, 8) != 255 || offset < -(1 << 19) || offset >= (1 << 19) || operation > 8 || type > 1 ||
++                (insn.words[2] & ~0x3fU & ~(0xfU << 23) & ~(0x7U << 9)) != 0x081ee140 || address == ~0U || (address & 1))
+                 return fail(index, "native global atomic mode");
+             emit(0xed00000000000000ULL | predicate | dest | (u64{address} << 8) |
+                 (u64{insn.Bits(32, 8)} << 20) | (u64{static_cast<u32>(offset) & 0xfffffU} << 28) |
+-                (u64{1} << 48));
++                (u64{1} << 48) | (u64{type} << 49) | (u64{operation} << 52));
+             break;
+         }
+         case 0xb97: { // SULD.P.2D/2D_ARRAY.IGN, direct descriptor and R, RG, or RGBA channels.
+@@ -1899,14 +1926,16 @@
+             // Maxwell's SHR, which clamps the count at 32 as the funnel shift does (MH Stories 3: 113 shaders).
+             const u32 shift_type = insn.Bits(73, 2);
+             if ((opcode != 0xa19 && insn.words[1] > 255) || shift == ~0U || (opcode == 0xa19 && insn.Bits(62, 2)) ||
+-                !right || insn.Bits(75, 1) ||
++                !right ||
+                 (insn.words[2] & ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) != (shift_type << 9)) {
+                 // the general check below reports these
+             } else if (!high_result && high == 255 && shift_type == 3) {
+-                emit(base(0x5c28000000000000ULL) | (u64{low} << 8) | (u64{shift} << 20));
++                // bit 75: .W, the count taken modulo 32 (MH Stories 3), Maxwell's SHR.W (bit 39)
++                emit(base(0x5c28000000000000ULL) | (u64{low} << 8) | (u64{shift} << 20) | (u64{insn.Bits(75, 1)} << 39));
+                 break;
+             } else if (high_result && low == 255 && shift_type == 2) {
+-                emit(base(0x5c28000000000000ULL) | (u64{high} << 8) | (u64{shift} << 20) | (u64{1} << 48));
++                emit(base(0x5c28000000000000ULL) | (u64{high} << 8) | (u64{shift} << 20) | (u64{1} << 48) |
++                     (u64{insn.Bits(75, 1)} << 39));
+                 break;
+             }
+             if ((opcode != 0xa19 && insn.words[1] > 255) || shift == ~0U ||
+@@ -1945,6 +1974,10 @@
+             if (insn.words[1] || insn.words[2]) return fail(index, "native NOP mode");
+             emit(0x50b0000000000f00ULL | predicate);
+             break;
++        case 0x946: // YIELD (MH Stories 3, in spin loops): a scheduling hint, a NOP here.
++            if (insn.words[1] || (insn.words[2] & ~0x03800000U)) return fail(index, "native yield mode");
++            emit(0x50b0000000000f00ULL | predicate);
++            break;
+         case 0x992: { // MEMBAR.SC: preserve workgroup/device visibility.
+             const u32 scope = insn.Bits(76, 3);
+             if (insn.words[1] || insn.words[2] != (scope << 12) ||
+@@ -2061,7 +2094,7 @@
+                 break;
+             }
+             if (insn.words[1] || insn.words[2] != (special << 8) ||
+-                (special != 0 && special != 17 && special != 29 && special != 33 && special != 34 && special != 35 &&
++                (special != 0 && special != 17 && special != 18 && special != 19 && special != 29 && special != 33 && special != 34 && special != 35 &&
+                  special != 37 && special != 38 && special != 39 &&
+                  special != 56 && special != 57 && special != 58 && special != 59 && special != 60))
+                 return fail(index, "native special register");
+@@ -4403,6 +4436,16 @@
+             }
+             const s64 target = s64{index} * 16 + 16 + relative;
+             if (target < 0 || target % 16) return fail(index, "native branch destination alignment");
++            // MH Stories 3: a program whose only way out is a predicated EXIT inside an endless loop (persistent threads,
++            // spinning with YIELD) ends with the compiler's unreachable "BRA ." and no unconditional EXIT. That self
++            // branch, unpredicated, with nothing open and no branch still to land past it, is the end: an EXIT.
++            if (opcode == 0x947 && target == s64{index} * 16 && branch_predicate == predicate && native_predicate == 7 &&
++                barrier_tokens.empty() && call_targets.empty() && !has_indirect_branch &&
++                std::none_of(relocations.begin(), relocations.end(),
++                             [&](const Relocation& relocation) { return relocation.target > index; })) {
++                emit(0xe30000000000000fULL | predicate);
++                return finish(index);
++            }
+             relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16});
+             emit(opcode == 0x947 ? 0xe24000000000000fULL | branch_predicate :
+                  !barrier_sync_scopes.back() ? 0xe2a000000007000fULL :

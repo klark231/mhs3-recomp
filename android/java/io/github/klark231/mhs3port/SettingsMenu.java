@@ -575,6 +575,15 @@ final class SettingsMenu {
                         + "default; 4x is a little lighter; off is the console's look. For new textures: reopen the game to see "
                         + "it everywhere.", "各向异性过滤让倾斜视角下的地面和墙面纹理保持清晰。16x 为默认；4x 略轻；关闭为主机原画面。对新加载的纹理生效，重启游戏后全部生效。"),
                 new String[] {"16x", "4x", tr("Off", "关")}, new String[] {null, "af_4x", "sin_af"});
+        exclusive(tr("Resolution", "分辨率"),
+                tr("The resolution the game renders at, chosen the way the console does it: Handheld renders like the "
+                        + "Switch 2 in your hands (about 720p, lighter on the GPU); Docked renders like it on a TV (about "
+                        + "1080p, sharper, heavier). Docked also presents the controls as a Pro Controller, as on a TV. "
+                        + "Restart the game to apply.",
+                        "游戏的渲染分辨率，按主机的方式选择：掌机模式按手持 Switch 2 渲染（约 720p，GPU 负担较轻）；主机模式按连接电视渲染"
+                                + "（约 1080p，更清晰，负担更重）。主机模式下手柄也按 Pro 手柄提供，与电视模式相同。重启游戏生效。"),
+                new String[] {tr("Handheld (720p)", "掌机（720p）"), tr("Docked (1080p)", "主机（1080p）")},
+                new String[] {null, TV_MODE});
         buildReShade();
         if (gpu == null) gpu = GpuInfo.read(folder);
         header(tr("Textures", "纹理"));
