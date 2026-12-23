@@ -95,6 +95,11 @@ bool install(Module& mod, std::string& err) {
             list.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         }
     }
+    // MH Stories 3 (0.26x): with nothing set, the three functions that build index strips like the GUI's (a base index
+    // and the 0xffff restart: main+0x766090, main+0x6d6aef4, main+0x39ce40; one instruction past their pacibsp), 20 each.
+    // <data>/sin_sondas_gui: none.
+    if (list.find("main+") == std::string::npos && !nnsdk::ini::on("sin_sondas_gui"))
+        list = "main+0x766094 20\nmain+0x6d6aef8 20\nmain+0x39ce44 20\n";
     if (list.find("main+") == std::string::npos) {
         printf("[sonda] ninguna\n");
         return true;
