@@ -908,7 +908,10 @@ Nvn2ComputeC0 nvn2_compute_c0(const uint8_t* control) {
     if (!control || control[0x56] != 5) return l;
     const uint32_t push = (control[0xa9] * 4u + 0xf) & ~0xfu, pushed = (control[0xaa] * 4u + 0xf) & ~0xfu;
     l.valid = true;
-    l.ubos = control[0xb1], l.ssbos = control[0xb2], l.textures = control[0xb3];
+    // 0xb4 counts the texture handles (0xb3 is 0 in every MH Stories 3 compute; 0xb6 counts the images after them):
+    // 064ff972e365dc66 has 0xb4 = 2 with its textures at hb, hb + 8 and its image at hb + 16. Reading 0xb3 left the NVN2
+    // texture table empty, so no compute texture resolved and every one sampled zero (the black grading LUT).
+    l.ubos = control[0xb1], l.ssbos = control[0xb2], l.textures = control[0xb4];
     l.pb = 0x10 + push;
     l.ub = l.pb + pushed;
     l.sb = l.ub + 0x10 * l.ubos;
