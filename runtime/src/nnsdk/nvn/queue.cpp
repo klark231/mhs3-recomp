@@ -209,7 +209,10 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
     // 0.26z13: the previous frame's copy by default (0.26z12's log: every list is recorded and submitted after the reset
     // that starts the next frame's GUI, never before it; and in its trace the pieces of one bar got different
     // translations, their constants taken from the staging being refilled). <data>/gui_epoca_actual: as 0.26z12.
-    static const bool earlier = !NVN_FLAG("gui_epoca_actual");
+    // 0.26z15: off again by default (0.26z14's log: every element's constants were copied in the same frame, with the
+    // staging already written that far: the copy kept at the reset is the previous frame, and with it even the Capcom logo
+    // jumped). <data>/gui_epoca_anterior: the kept frame, as 0.26z13/z14.
+    static const bool earlier = NVN_FLAG("gui_epoca_anterior");
     const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
     size_t draws = 0, changed = 0, from_frame = 0, from_now = 0;
     for (const nvn::CommandList* c : lists) {
@@ -590,7 +593,7 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
 // the constants staging, it is pointed at the same bytes of the frame kept at the last reset (copied to this thread's
 // buffer; the memcpy runs right after the hook, on this thread). <data>/gui_epoca_actual: not changed.
 extern "C" __attribute__((visibility("default"))) void mhs3_gui_constants_copy(const uint64_t* regs_in) {
-    static const bool off = NVN_FLAG("gui_epoca_actual");
+    static const bool off = !NVN_FLAG("gui_epoca_anterior");  // 0.26z15: off by default (see gui_staging_fill)
     if (off) return;
     auto* regs = const_cast<uint64_t*>(regs_in);  // restored from here when the hook returns
     const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
@@ -628,7 +631,7 @@ extern "C++" namespace nvn {
 // UpdateUniformBuffer (cmdbuf.cpp) with data from the GUI's constants staging: the same bytes from the frame kept at the
 // last reset (the one these draws belong to; the staging is already the next frame's). false: use data as it is.
 bool gui_constants(const void* data, size_t size, void* out) {
-    static const bool off = NVN_FLAG("gui_epoca_actual");
+    static const bool off = !NVN_FLAG("gui_epoca_anterior");
     if (off || !data || !size) return false;
     const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
     const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);

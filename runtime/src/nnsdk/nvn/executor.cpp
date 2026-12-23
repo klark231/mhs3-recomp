@@ -3081,6 +3081,7 @@ private:
         int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // unión de lo que pueden tocar sus draws (sin recortar)
     };
     PassScan scan_;
+    int gui_ubo_dumps_ = 0;  // DEPURACIÓN: whole ubo0 of the traced frame's GUI draws (trace)
     const PassScan& scan_pass(const cmd::SetRenderTargets& pass);
     // Pass census (census.h): every pass of one frame, at presented frame 900 and after the scene changes size
     uint64_t census_frame_ = ~0ull;
@@ -13893,6 +13894,19 @@ void Executor::trace_draw(const cmd::Draw& d) {
             if (u.address && u.size >= 192) memcpy(t, reinterpret_cast<const void*>(u.address + 176), 16);
             NVN_LOG("F   vértices:%s | ubo0 %#llx traslación %.1f %.1f %.1f %.1f\n", pos.c_str(),
                     static_cast<unsigned long long>(u.address), t[0], t[1], t[2], t[3]);
+            // The whole ubo0 (the GUI's 288 bytes of element constants: what the vertex shader multiplies by), for the
+            // first 40 GUI draws of the traced frame
+            if (u.address && u.size >= 288 && u.size <= 512 && gui_ubo_dumps_ < 40) {
+                gui_ubo_dumps_++;
+                const auto* f = reinterpret_cast<const float*>(u.address);
+                std::string all;
+                for (int i = 0; i < 72; i++) {
+                    char b[24];
+                    snprintf(b, sizeof b, "%s%.4g", i % 4 ? " " : i ? " | " : "", f[i]);
+                    all += b;
+                }
+                NVN_LOG("F   ubo0 entero: %s\n", all.c_str());
+            }
         }
     }
     // DEPURACIÓN (<datos>/NIER_VOLCAR_VB = huellas de pixel shader, "huella,huella"): los índices y los vértices que usa
@@ -19898,6 +19912,7 @@ void Executor::dump_frame(Texture* presented) {
         traced_draws_ = 0;
         memset(trace_counts_, 0, sizeof trace_counts_);
         NVN_LOG("traza del frame %llu (pedida por el detector)\n", static_cast<unsigned long long>(trace_frame_));
+        gui_ubo_dumps_ = 0;
     }
     if (frame_ % 600 == 0 && (prof_wait_ok_ || prof_wait_late_ || prof_wait_over_)) {  // wait_async
         NVN_LOG("pipelines esperadas (en 600 frames): %llu a tiempo y dibujadas, %llu no llegaron, %llu sin presupuesto del "
@@ -19955,6 +19970,7 @@ void Executor::dump_frame(Texture* presented) {
             traced_draws_ = 0;
             memset(trace_counts_, 0, sizeof trace_counts_);
             NVN_LOG("traza del frame %llu\n", static_cast<unsigned long long>(trace_frame_));
+            gui_ubo_dumps_ = 0;
         }
     }
     if (frame_ == trace_frame_ + 1 && watch_addr_ && nnsdk::host().watch_writes && getenv("NIER_VIGILAR")) {
