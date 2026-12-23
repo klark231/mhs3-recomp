@@ -7,6 +7,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -864,6 +865,67 @@ static void downsample(void* cmd, const void* src, const void* src_view, const v
     if (s && d) record(cmd, cmd::Downsample{use(cmd, s), view_of(src_view), use(cmd, d), view_of(dst_view)});
 }
 void nvnCommandBufferDownsample(void* cmd, const void* src, const void* dst) { downsample(cmd, src, nullptr, dst, nullptr); }
+
+// --- DLSS (Switch 2): the game renders below the output size and asks the driver to upscale into its output texture
+// (MH Stories 3: 1264x712 into 1280x720, the tonemap's input). Without it the output stayed empty and the screen showed
+// only the grading LUT's colour for black. Here a filtered blit of the input's subrectangle over the whole output
+// (CopyTexture scales with a linear filter), no temporal accumulation: depth, motion vectors, exposure and jitter are kept
+// for when a real upscaler (FSR) takes their place.
+namespace {
+struct DlssParams {
+    const void *input = nullptr, *input_view = nullptr, *output = nullptr, *output_view = nullptr;
+    int sub_w = 0, sub_h = 0;
+    float jitter_x = 0, jitter_y = 0;
+};
+std::mutex g_dlss_mutex;
+std::unordered_map<const void*, DlssParams> g_dlss;
+DlssParams& dlss_params(const void* p) { return g_dlss[p]; }
+}  // namespace
+void nvnDlssParametersSetDefaults(void* p, const void*) {
+    std::lock_guard<std::mutex> lock(g_dlss_mutex);
+    dlss_params(p) = {};
+}
+void nvnDlssParametersSetInputColor(void* p, const void* texture, const void* view) {
+    std::lock_guard<std::mutex> lock(g_dlss_mutex);
+    DlssParams& d = dlss_params(p);
+    d.input = texture, d.input_view = view;
+}
+void nvnDlssParametersSetOutputColor(void* p, const void* texture, const void* view) {
+    std::lock_guard<std::mutex> lock(g_dlss_mutex);
+    DlssParams& d = dlss_params(p);
+    d.output = texture, d.output_view = view;
+}
+void nvnDlssParametersSetInputSubrectangleSize(void* p, int width, int height) {
+    std::lock_guard<std::mutex> lock(g_dlss_mutex);
+    DlssParams& d = dlss_params(p);
+    d.sub_w = width, d.sub_h = height;
+}
+void nvnDlssParametersSetDepth(void*, const void*, const void*) {}
+void nvnDlssParametersSetMotionVectors(void*, const void*, const void*) {}
+void nvnDlssParametersSetExposureTexture(void*, const void*, const void*) {}
+void nvnDlssParametersSetHistoryReset(void*, int) {}
+void nvnDlssParametersSetJitterOffset(void*, const float*) {}
+void nvnCommandBufferEvaluateDlss(void* cmd, const void* /*network*/, const void* params) {
+    DlssParams d;
+    {
+        std::lock_guard<std::mutex> lock(g_dlss_mutex);
+        auto it = g_dlss.find(params);
+        if (it == g_dlss.end()) return;
+        d = it->second;
+    }
+    Texture* in = texture_of(d.input);
+    Texture* out = texture_of(d.output);
+    static int logged = 0;  // DEPURACIÓN
+    if (nvn::first_times(logged, 12))
+        NVN_LOG("EvaluateDlss: %dx%d (subrect %dx%d) formato 0x%x -> %dx%d formato 0x%x%s\n", in ? in->desc.width : 0,
+                in ? in->desc.height : 0, d.sub_w, d.sub_h, in ? in->desc.format : 0, out ? out->desc.width : 0,
+                out ? out->desc.height : 0, out ? out->desc.format : 0, in && in == out ? " (la misma: nada)" : "");
+    if (!in || !out || in == out) return;
+    const int sw = d.sub_w > 0 ? std::min(d.sub_w, in->desc.width) : in->desc.width;
+    const int sh = d.sub_h > 0 ? std::min(d.sub_h, in->desc.height) : in->desc.height;
+    const CopyRegion src{0, 0, 0, sw, sh, 1}, dst{0, 0, 0, out->desc.width, out->desc.height, 1};
+    record(cmd, cmd::CopyTexture{use(cmd, in), view_of(d.input_view), src, use(cmd, out), view_of(d.output_view), dst});
+}
 void nvnCommandBufferDownsampleTextureView(void* cmd, const void* src, const void* src_view, const void* dst,
                                            const void* dst_view) {
     downsample(cmd, src, src_view, dst, dst_view);
@@ -1245,6 +1307,16 @@ NVN_PROC(nvnCommandBufferSetCopyImageStride);
 NVN_PROC(nvnCommandBufferGetCopyRowStride);
 NVN_PROC(nvnCommandBufferGetCopyImageStride);
 NVN_PROC(nvnCommandBufferDownsample);
+NVN_PROC(nvnDlssParametersSetDefaults);
+NVN_PROC(nvnDlssParametersSetInputColor);
+NVN_PROC(nvnDlssParametersSetOutputColor);
+NVN_PROC(nvnDlssParametersSetInputSubrectangleSize);
+NVN_PROC(nvnDlssParametersSetDepth);
+NVN_PROC(nvnDlssParametersSetMotionVectors);
+NVN_PROC(nvnDlssParametersSetExposureTexture);
+NVN_PROC(nvnDlssParametersSetHistoryReset);
+NVN_PROC(nvnDlssParametersSetJitterOffset);
+NVN_PROC(nvnCommandBufferEvaluateDlss);
 NVN_PROC(nvnCommandBufferDownsampleTextureView);
 NVN_PROC(nvnCommandBufferTiledDownsample);
 NVN_PROC(nvnCommandBufferTiledDownsampleTextureView);
