@@ -17632,6 +17632,33 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
         textures.push_back(b);
     }
+    {  // DEPURACIÓN: what each compute's textures and images resolve to, first 2 dispatches of each shader (64 at
+       // most): MH Stories 3's grading LUT is written all zero with good constants, so its two inputs are suspect.
+        static std::unordered_map<uint64_t, int> seen;
+        int* n = cs && (seen.size() < 64 || seen.count(cs->print)) ? &seen[cs->print] : nullptr;
+        if (n && *n < 2) {
+            ++*n;
+            for (const Bound& b : textures) {
+                std::string head;
+                char t[8];
+                if (b.tex && b.tex->storage)
+                    for (int i = 0; i < 16; i++) snprintf(t, sizeof t, "%02x", reinterpret_cast<const uint8_t*>(b.tex->storage)[i]), head += t;
+                if (b.tex)
+                    NVN_LOG("compute %016llx frame %llu %s c%u[0x%x] -> %dx%dx%d target %d formato 0x%x storage %#llx%s%s sampler %p | %s\n",
+                            static_cast<unsigned long long>(cs->print), static_cast<unsigned long long>(frame_),
+                            b.r->kind == Resource::Image ? (b.r->is_written ? "imagen escrita" : "imagen leída") : "textura",
+                            b.r->cbuf_index, b.r->cbuf_offset, b.tex->desc.width, b.tex->desc.height, b.tex->desc.depth,
+                            b.tex->desc.target, b.tex->desc.format,
+                            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(b.tex->storage)),
+                            b.tex->image ? "" : " SIN IMAGEN", b.tex->gpu_written ? " (GPU)" : " (CPU)",
+                            static_cast<const void*>(b.smp), head.c_str());
+                else
+                    NVN_LOG("compute %016llx frame %llu %s c%u[0x%x] -> SIN RESOLVER\n", static_cast<unsigned long long>(cs->print),
+                            static_cast<unsigned long long>(frame_), b.r->kind == Resource::Image ? "imagen" : "textura",
+                            b.r->cbuf_index, b.r->cbuf_offset);
+            }
+        }
+    }
 
     const ProgramStage* stages[kStages] = {};
     stages[S] = cs;
@@ -18260,8 +18287,8 @@ void Executor::dump_integer(Texture& t, const std::string& name) {
 // (sondas 64x32x384, rejilla 32x80x32, cubemap 256²) para mirarlos fuera.
 void Executor::dump_volume(Texture& t, const std::string& name) {
     const FormatInfo* f = format_info(t.desc.format);
-    if (!t.image || !f || (f->bytes != 4 && f->bytes != 1) || f->block != 1 || !(t.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
-        NVN_LOG("volcado %s: %dx%dx%d formato 0x%x sin volcar (solo 1 o 4 bytes por texel)\n", name.c_str(), t.desc.width,
+    if (!t.image || !f || (f->bytes != 4 && f->bytes != 1 && f->bytes != 8) || f->block != 1 || !(t.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {  // 8: RGBA16F (MH Stories 3's 33³ grading LUTs), .raw only
+        NVN_LOG("volcado %s: %dx%dx%d formato 0x%x sin volcar (solo 1, 4 u 8 bytes por texel)\n", name.c_str(), t.desc.width,
                 t.desc.height, t.desc.depth, t.desc.format);
         return;
     }
