@@ -583,6 +583,47 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
     }
 }
 
+// 0.26z14: MH Stories 3's GUI doesn't send its element constants with UpdateUniformBuffer (0.26z13 saw none of 288
+// bytes): the game copies them itself into each draw's record, the ubo0 its draws bind (main+0x4f3698, +0x4f4e1c,
+// +0x4f55e4: memcpy(record, constants, 0x120)), when the draws are recorded, from the constants staging, by then already
+// being filled with the next frame's GUI. Hooked on the "mov w2, #0x120" before each memcpy (loader/probe.cpp): if x1 is in
+// the constants staging, it is pointed at the same bytes of the frame kept at the last reset (copied to this thread's
+// buffer; the memcpy runs right after the hook, on this thread). <data>/gui_epoca_actual: not changed.
+extern "C" __attribute__((visibility("default"))) void mhs3_gui_constants_copy(const uint64_t* regs_in) {
+    static const bool off = NVN_FLAG("gui_epoca_actual");
+    if (off) return;
+    auto* regs = const_cast<uint64_t*>(regs_in);  // restored from here when the hook returns
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return;
+    const auto* cbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x48);
+    const uint32_t ccap = *reinterpret_cast<const uint32_t*>(alloc + 0x50), cused = *reinterpret_cast<const uint32_t*>(alloc + 0x58);
+    const auto* src = reinterpret_cast<const uint8_t*>(regs[1]);
+    if (!cbase || src < cbase || src + 0x120 > cbase + ccap) return;
+    const size_t at = size_t(src - cbase);
+    static thread_local uint8_t buffer[8][0x120];
+    static thread_local unsigned next = 0;
+    static std::atomic<uint64_t> redirected{0}, refilled{0}, missing{0};
+    if (at + 0x120 <= cused) refilled++;  // (DEPURACIÓN) the live staging has already been written that far this frame
+    {
+        const uint64_t epoch = g_gui_epoch.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(g_gui_frames_mutex);
+        const GuiFrame& f = g_gui_frames[epoch % 4];
+        if (f.epoch != epoch || at + 0x120 > f.c.size()) {
+            missing++;
+            return;
+        }
+        uint8_t* out = buffer[next++ % 8];
+        memcpy(out, f.c.data() + at, 0x120);
+        regs[1] = reinterpret_cast<uint64_t>(out);
+    }
+    const uint64_t n = ++redirected;
+    if (n == 1 || n == 100 || n == 10000 || n == 100000)
+        NVN_LOG("GUI: %llu copias de constantes de elemento tomadas del frame guardado (%llu con el staging ya reescrito "
+                "hasta ahí, %llu sin frame guardado)\n", static_cast<unsigned long long>(n),
+                static_cast<unsigned long long>(refilled.load()), static_cast<unsigned long long>(missing.load()));
+}
+
 extern "C++" namespace nvn {
 // UpdateUniformBuffer (cmdbuf.cpp) with data from the GUI's constants staging: the same bytes from the frame kept at the
 // last reset (the one these draws belong to; the staging is already the next frame's). false: use data as it is.

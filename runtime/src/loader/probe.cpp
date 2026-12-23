@@ -128,7 +128,15 @@ bool install(Module& mod, std::string& err) {
     };
     // (in libnnsdk, queue.cpp: looked up by name, the loader doesn't link it)
     const auto gui_reset = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_frame_reset"));
-    const Builtin builtins[] = {{0x47ec28, 0xB9002B3F, gui_reset}};
+    // 0.26z14: the three copies of an element's 288 bytes of constants into its draw record (the GUI's ubo0), at their
+    // "mov w2, #0x120" right before the memcpy (x0 the record, x1 the element's constants in the staging):
+    // mhs3_gui_constants_copy may point x1 at the kept frame's bytes (the hook's registers are restored from what it
+    // leaves in them).
+    const auto gui_constants = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_constants_copy"));
+    const Builtin builtins[] = {{0x47ec28, 0xB9002B3F, gui_reset},
+                                {0x4f3690, 0x52802402, gui_constants},
+                                {0x4f4e14, 0x52802402, gui_constants},
+                                {0x4f55e0, 0x52802402, gui_constants}};
     for (const Builtin& b : builtins) {
         if (!b.fn || nnsdk::ini::on("sin_gancho_gui") || b.offset >= mod.seg_size[0] || g_count >= 64) continue;
         auto* site = reinterpret_cast<uint32_t*>(text + b.offset);
