@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -255,7 +256,7 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
             memcpy(bytes + vn, g.ibase, in);
             from_now++;
         }
-        gui_rebase_list(list, gi, bytes + vn, in, &draws, &changed);
+        if (nvn::gui_copy_whole_list()) gui_rebase_list(list, gi, bytes + vn, in, &draws, &changed);  // (per draw: gui_fill_draws)
         uv->size = static_cast<uint32_t>(vn), uv->data = bytes;
         ui->size = static_cast<uint32_t>(in), ui->data = bytes + vn;
     }
@@ -287,8 +288,8 @@ bool gui_copy_memory(uint64_t address) {
     return false;
 }
 void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
-    static const bool ubos = !NVN_FLAG("sin_ubo_gui");
-    size_t draws = 0, ubo_copies = 0, ubo_skipped = 0;
+    static const bool ubos = NVN_FLAG("ubo_gui");  // 0.26z17: off by default (they're written in the same frame)
+    size_t draws = 0, ubo_copies = 0, ubo_skipped = 0, rebased = 0, shifted = 0, unaligned = 0;
     // The ranges the submission's own UpdateUniformBuffers write (the replay writes those in order): not taken here.
     // Ours (data in a list's gui_bytes) don't count.
     std::vector<std::pair<uint64_t, uint64_t>> updated;
@@ -341,10 +342,56 @@ void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
             uint32_t lo = 0xffff, hi = 0;
             for (int i = 0; i < g.count; i++)
                 if (idx[i] != 0xffff) lo = std::min<uint32_t>(lo, idx[i]), hi = std::max<uint32_t>(hi, idx[i]);
+            // 0.26z17 (from the capture replayed offline, tools/gui_replay.py): the staging holds batches of other vertex
+            // sizes too (a full-screen quad of 24-byte vertices, drawn without indices), and after one, the 20-byte batches
+            // no longer start at a multiple of 20: their base vertex (the batch's offset / 20, rounded down) lands up to 16
+            // bytes before their first vertex, and every draw after it read its positions from its colours. Each draw's
+            // vertices are taken from the shift (0, 4, ... 16 bytes) at which they all look like GUI vertices (position
+            // and UV finite and in range) and written where the draw reads them. With the base vertex lowered by the
+            // smallest index (gui_rebase), that is from its base vertex on. <data>/sin_alinear_gui: no shift.
+            static const bool align = !NVN_FLAG("sin_alinear_gui");
+            static const bool rebase = !NVN_FLAG("sin_base_gui");
             if (lo <= hi) {
-                const int64_t first = int64_t{g.base_vertex} + lo, last = int64_t{g.base_vertex} + hi;
-                if (first >= 0 && (last + 1) * 20 <= int64_t{g.vcap})
-                    copies.push_back({g.cmd, g.vbase + first * 20, g.gv + uint64_t(first) * 20, size_t(last - first + 1) * 20});
+                auto* draw = g.cmd + slots < n_cmds ? std::get_if<nvn::cmd::Draw>(&list->commands[g.cmd + slots]) : nullptr;
+                int64_t base = g.base_vertex;
+                if (rebase && lo && draw && draw->base_vertex == g.base_vertex) {
+                    draw->base_vertex = g.base_vertex - static_cast<int>(lo);  // (once: next time base_vertex differs)
+                    rebased++;
+                }
+                if (draw && draw->base_vertex != g.base_vertex) base = int64_t{draw->base_vertex};
+                const int64_t first = base + lo, last = base + hi;  // what the draw reads
+                const int64_t src_first = rebase && lo ? int64_t{g.base_vertex} : first;  // where its batch starts
+                if (first >= 0 && src_first >= 0) {
+                    size_t shift = 0;
+                    if (align) {
+                        shift = ~size_t{0};
+                        for (size_t cand = 0; cand < 20 && shift == ~size_t{0}; cand += 4) {
+                            bool good = (src_first + (last - first) + 1) * 20 + int64_t(cand) <= int64_t{g.vcap};
+                            for (int64_t k = 0; good && k <= last - first; k++) {
+                                const uint8_t* v = g.vbase + (src_first + k) * 20 + cand;
+                                float f[3];
+                                uint16_t uv[2];
+                                memcpy(f, v, 12), memcpy(uv, v + 16, 4);
+                                auto half_ok = [](uint16_t h) { return ((h >> 10) & 0x1f) != 0x1f && ((h >> 10) & 0x1f) < 21; };  // finite, |x| < 64
+                                good = std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]) && std::fabs(f[2]) < 1000.0f &&
+                                       std::fabs(f[0]) < 10000.0f && std::fabs(f[1]) < 10000.0f && half_ok(uv[0]) && half_ok(uv[1]);
+                            }
+                            if (good) shift = cand;
+                        }
+                        if (shift == ~size_t{0}) shift = 0, unaligned++;
+                        else if (shift) shifted++;
+                    }
+                    const size_t bytes = size_t(last - first + 1) * 20;
+                    if (size_t(src_first) * 20 + shift + bytes <= g.vcap &&
+                        size_t(first) * 20 + bytes <= g.vcap) {
+                        copies.push_back({g.cmd, g.vbase + src_first * 20 + shift, g.gv + uint64_t(first) * 20, bytes});
+                        // after the draw (gui_draw_after's slot), the staging's own bytes back in that range
+                        const uint32_t after = g.cmd + slots + 1;
+                        if ((shift || first != src_first) && after < n_cmds &&
+                            std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[after]))
+                            copies.push_back({after, g.vbase + first * 20, g.gv + uint64_t(first) * 20, bytes});
+                    }
+                }
             }
             copies.push_back({g.cmd + 1, g.ibase + g.ioff, g.gi + g.ioff, ibytes});
             if (!ubos) continue;
@@ -386,10 +433,11 @@ void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
         }
     }
     static int told = 0;
-    if (draws && told < 12) {
+    if (draws && (told < 4 || (draws >= 20 && told < 16))) {
         told++;
-        NVN_LOG("GUI por draw: %zu draws en el envío, %zu copias de sus uniform buffers (%zu que la lista escribe ella)\n", draws,
-                ubo_copies, ubo_skipped);
+        NVN_LOG("GUI por draw: %zu draws en el envío, %zu con la base bajada, %zu con sus vértices desplazados, %zu sin "
+                "desplazamiento que valga; %zu copias de uniform buffers (%zu que la lista escribe ella)\n", draws, rebased,
+                shifted, unaligned, ubo_copies, ubo_skipped);
     }
 }
 // 0.26z11: the GUI's draws name their vertices twice. Its builder (main+0x6eca4) takes, for each batch of n quads, 80·n
@@ -522,8 +570,8 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
                 }
         }
         if (nvn::gui_copy_at_submit()) {
-            if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
-            else gui_fill_draws(lists);
+            gui_staging_fill(lists);  // (per-draw too: the whole staging before the first GUI draw, then each draw's own)
+            if (!nvn::gui_copy_whole_list()) gui_fill_draws(lists);
         }  // otherwise each draw carries its bytes from when it was recorded (cmdbuf.cpp)
         return;
     }
@@ -728,8 +776,9 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
     return *vertices && *indices;
 }
 bool gui_copy_whole_list() {
-    static const bool per_draw = NVN_FLAG("copia_gui_por_draw");  // 0.26z7-z9
-    return !per_draw;
+    // 0.26z17: each draw's own bytes again (gui_fill_draws), realigned; <data>/copia_gui_lista: the whole staging per list
+    static const bool whole = NVN_FLAG("copia_gui_lista");
+    return whole;
 }
 bool gui_copy_at_submit() {
     static const bool at_record = NVN_FLAG("copia_gui_al_grabar");

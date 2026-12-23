@@ -77,8 +77,11 @@ def decode_texture(t):
             im = Image.open(io.BytesIO(dds(data, w, h, b'DX10', 98)))
         elif t['bpb'] == 4 and t['bw'] == 1:
             im = Image.frombytes('RGBA', (w, h), data[:w * h * 4])
-        elif t['bpb'] == 1 and t['bw'] == 1:
-            im = Image.frombytes('L', (w, h), data[:w * h]).convert('RGBA')
+        elif t['bpb'] == 1 and t['bw'] == 1:  # R8: a coverage mask (glyph cache, GUI masks): white with that alpha
+            a = np.frombuffer(data[:w * h], dtype=np.uint8).reshape(h, w).astype(np.float32) / 255.0
+            out = np.ones((h, w, 4), dtype=np.float32)
+            out[..., 3] = a
+            return out
         else:
             return None
         im.load()
@@ -116,7 +119,7 @@ def triangles(idx, prim):
     return out
 
 
-def raster(canvas, p, uv, col, tex):
+def raster(canvas, p, uv, col, tex, vcol=None):
     """Fills a triangle (screen points p[3], uv[3]) into canvas (H, W, 4 float) with tex (or flat col), alpha over."""
     H, W = canvas.shape[:2]
     x0, y0 = int(max(0, np.floor(p[:, 0].min()))), int(max(0, np.floor(p[:, 1].min())))
@@ -140,6 +143,8 @@ def raster(canvas, p, uv, col, tex):
         ui = np.clip(u.astype(np.int64), 0, tex.shape[1] - 1)
         vi = np.clip(v.astype(np.int64), 0, tex.shape[0] - 1)
         src = tex[vi, ui]
+        if vcol is not None:
+            src = src * np.asarray(vcol, dtype=np.float32)
     else:
         src = np.broadcast_to(np.array(col, dtype=np.float32), ys.shape + (4,))
     region = canvas[y0:y1 + 1, x0:x1 + 1]
@@ -205,11 +210,37 @@ def main():
         sx, sy = W / max(d['rtw'], 1), H / max(d['rth'], 1)  # the render target to the 1920x1080 canvas
         tex = decoded.get(d['tex'])
 
+        # --align: the batch's vertices may start 4..16 bytes past base * stride (a batch of another vertex size, e.g. a
+        # 24-byte quad, before it in the staging): the smallest shift whose vertices all look like GUI vertices
+        shift = 0
+        if '--align' in args:
+            vi = [int(i) for i in idx[:n] if i != 0xffff]
+            for cand in range(0, stride, 4):
+                good = True
+                for i in vi:
+                    o = (base + i - vfirst) * stride + cand
+                    if o < 0 or o + stride > len(vbytes):
+                        good = False
+                        break
+                    x, y, z = struct.unpack_from('<3f', vbytes, o)
+                    uu, vv = half(vbytes[o + 16:o + 20])
+                    if not (np.isfinite([x, y, z, uu, vv]).all() and abs(z) < 1000 and abs(x) < 10000 and abs(y) < 10000
+                            and abs(uu) < 64 and abs(vv) < 64):
+                        good = False
+                        break
+                if good:
+                    shift = cand
+                    break
+            d['shift'] = shift
+
         def vertex(i):
             k = base + int(i) - vfirst
             if k < 0 or k >= nverts:
                 return None
-            raw = vbytes[k * stride:(k + 1) * stride]
+            o = k * stride + shift
+            raw = vbytes[o:o + stride]
+            if len(raw) < stride:
+                return None
             x, y, z = struct.unpack_from('<3f', raw, 0)
             u, v = half(raw[16:20]) if stride >= 20 else (0.0, 0.0)
             c = np.array([x, y, z, 1.0]) @ M
@@ -217,8 +248,9 @@ def main():
                 return None
             ndc = c[:2] / c[3]
             px = (vpx + (ndc[0] * 0.5 + 0.5) * vpw) * sx
-            py = (vpy + (ndc[1] * 0.5 + 0.5) * vph) * sy
-            return (px, py, float(u), float(v))
+            py = (vpy + (0.5 - ndc[1] * 0.5) * vph) * sy  # (NDC y up)
+            col = np.frombuffer(raw[12:16], dtype=np.uint8).astype(np.float32) / 255.0
+            return (px, py, float(u), float(v), col)
 
         col = (((d['seq'] * 67) % 200 + 55) / 255, ((d['seq'] * 131) % 200 + 55) / 255, ((d['seq'] * 29) % 200 + 55) / 255, 0.5)
         for tri in triangles(idx[:n], d['prim']):
@@ -229,13 +261,14 @@ def main():
             if np.abs(p).max() > 20000:
                 continue
             uv = np.array([[v[2], v[3]] for v in vs], dtype=np.float32)
+            vcol = np.mean([v[4] for v in vs], axis=0)
             if rects:
                 dr.polygon([tuple(q) for q in p], outline=tuple(int(c * 255) for c in col[:3]))
             else:
-                raster(canvas, p, uv, col, tex)
+                raster(canvas, p, uv, vcol if tex is None else col, tex, vcol)
         if '--list' in args:
             print(d['seq'], 'count', n, 'base now/rec', d['base_now'], d['base_rec'], 'idx', list(idx[:6]),
-                  'T', np.round(Wm[3], 1).tolist(), 'tex', hex(d['tex']))
+                  'T', np.round(Wm[3], 1).tolist(), 'tex', hex(d['tex']), 'shift', d.get('shift'))
     if rects:
         draw_img.save(out)
     else:

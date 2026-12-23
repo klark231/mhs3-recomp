@@ -762,6 +762,14 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
     if (!list) return;
     nvn::gui_note_draw(list, indices - gi, count, base_vertex);
     if (nvn::gui_copy_at_submit() && !nvn::gui_copy_whole_list()) {
+        // 0.26z17: first, before the list's first GUI draw, the whole staging as it is (gui_staging_fill): what draws
+        // without indices read (the 24-byte full-screen quad)
+        if (list->gui_update < 0) {
+            list->gui_update = static_cast<int>(list->commands.size());
+            list->gui_epoch = nvn::gui_epoch();
+            add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
+            add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+        }
         // 0.26z7: the staging it was built in, read at submission (gui_fill_draws, queue.cpp)
         const uint8_t *vs = nullptr, *is = nullptr;
         size_t vcap = 0, icap = 0;
@@ -806,6 +814,17 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
                 static_cast<unsigned long long>(ioff), base_vertex, idx[0], count > 1 ? idx[1] : 0, count > 2 ? idx[2] : 0,
                 count > 3 ? idx[3] : 0, static_cast<long long>(first), static_cast<long long>(last));
 }
+// 0.26z17: after a GUI draw whose vertices gui_fill_draws realigns, one more UpdateBuffer that puts the staging's own
+// bytes back there (a draw without indices further on, such as the full-screen quad of 24-byte vertices, reads them as
+// they are). Only with the per-draw copies and once that draw was noted (gui_draw).
+void gui_draw_after(void* cmd, int type, uint64_t indices) {
+    if (type != 1 || !nvn::gui_copy_at_submit() || nvn::gui_copy_whole_list() || nvn::gui_staging_off()) return;
+    uint64_t gv = 0, gi = 0;
+    if (!nvn::gui_buffers(&gv, &gi) || indices < gi || indices >= gi + 0x40000) return;
+    CommandList* list = recording(cmd);
+    if (!list || list->gui_draws.empty() || list->gui_draws.back().cmd + CommandList::kGuiSlots + 1 != list->commands.size()) return;
+    add(*list, cmd::UpdateBuffer{0, 0, nullptr});
+}
 // DEPURACIÓN (<data>/captura_gui): the draw as the staging holds it now, kept with the list (queue.cpp)
 void gui_capture(void* cmd, int type, int count, uint64_t indices, int base_vertex) {
     if (type != 1 || !nvn::gui_capture_on()) return;
@@ -821,6 +840,7 @@ void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count,
     gui_capture(cmd, type, count, indices, 0);
     nvn::probe_indices("grabado", indices, type, count, 0);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
@@ -828,6 +848,7 @@ void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, 
     gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDrawArraysInstanced(void* cmd, int primitive, int first, int count, int base_instance,
                                          int instances) {
@@ -845,6 +866,7 @@ void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, i
     gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDispatchCompute(void* cmd, int x, int y, int z) { record(cmd, cmd::Dispatch{x, y, z}); }
 // Indirectos: los parámetros los escribe a menudo la propia GPU (un compute anterior), así que se leen
