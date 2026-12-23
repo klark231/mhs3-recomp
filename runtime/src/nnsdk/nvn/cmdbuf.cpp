@@ -18,6 +18,7 @@
 
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/watch.h"
+#include "nnsdk/runtime.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 
@@ -1346,6 +1347,14 @@ static void dump_words(const char* what, uint64_t at, size_t n) {
     }
 }
 static void scan_for_gui_owners() {
+    {  // 0.26y: the GUI's vertex/index allocator, *(main+0xc03acf8) (main+0x766090 takes its space there)
+        const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+        uint64_t alloc = 0;
+        iovec l{&alloc, 8}, r{reinterpret_cast<void*>(slot), 8};
+        if (syscall(SYS_process_vm_readv, getpid(), &l, 1, &r, 1, 0) == 8 && alloc) dump_words("asignador de la GUI", alloc, 16);
+        else NVN_LOG("asignador de la GUI: *(main+0xc03acf8) = %#llx\n", static_cast<unsigned long long>(alloc));
+    }
+    return;  // 0.26w answered the rest (no owner holds the buffer objects)
     const uint64_t objects[2] = {0x68921c71d0ull, 0x68921c7310ull};  // vertices, indices (0.26u/0.26v: the same every run)
     for (uint64_t o : objects) dump_words("objeto de buffer de la GUI", o, 32);
     FILE* maps = fopen("/proc/self/maps", "r");

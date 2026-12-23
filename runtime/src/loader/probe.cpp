@@ -99,7 +99,11 @@ bool install(Module& mod, std::string& err) {
     // and the 0xffff restart: main+0x766090, main+0x6d6aef4, main+0x39ce40; one instruction past their pacibsp), 20 each.
     // <data>/sin_sondas_gui: none.
     if (list.find("main+") == std::string::npos && !nnsdk::ini::on("sin_sondas_gui"))
-        list = "main+0x766094 20\nmain+0x6d6aef8 20\nmain+0x39ce44 20\n";
+        // 0.26y: main+0x766090 runs (GameThread and JobThread(High), from main+0x765840); it takes its vertex and index
+        // space from the allocator at *(main+0xc03acf8): +0x18 vertex base, +0x20 capacity, +0x28 used (CAS), +0x30 index
+        // base, +0x38 / +0x40 the same; on overflow it sets bit 2 of +0xb and writes nothing (main+0x76675c, main+0x766774,
+        // then main+0x766788). Probes: the allocator as read (x8), both overflows and the give-up.
+        list = "main+0x7661b4 6\nmain+0x7661f4 6\nmain+0x76675c 10\nmain+0x766774 10\nmain+0x766788 10\nmain+0x766248 6\n";
     if (list.find("main+") == std::string::npos) {
         printf("[sonda] ninguna\n");
         return true;
