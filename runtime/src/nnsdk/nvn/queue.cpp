@@ -142,6 +142,9 @@ void nvnQueueFinalize(void* queue) { g_queues.destroy(queue); }
 // is made into the list (CommandList::gui_update, recorded before its first GUI draw by cmdbuf.cpp) and the replay writes it
 // into the GPU buffers in its place in the order, as UpdateUniformBuffer. The submission-time copy only runs until the
 // buffers are learned (and always with <data>/copia_gui_ciega, the 0.26z2 behaviour).
+extern "C++" namespace nvn {
+void gui_compare(const std::vector<const CommandList*>& lists);
+}
 namespace {
 std::atomic<uint64_t> g_gui_vb{0}, g_gui_ib{0};
 bool gui_blind() {
@@ -194,6 +197,7 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_copia_gui");
     if (off) return;
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
+        nvn::gui_compare(lists);
         if (nvn::gui_copy_at_submit()) gui_staging_fill(lists);  // otherwise each draw carries its bytes (cmdbuf.cpp)
         return;
     }
@@ -256,8 +260,54 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
     return *vertices && *indices;
 }
 bool gui_copy_at_submit() {
-    static const bool at_submit = NVN_FLAG("copia_gui_envio");
-    return at_submit;
+    static const bool at_record = NVN_FLAG("copia_gui_al_grabar");
+    return !at_record;
+}
+// DEPURACIÓN: the first GUI draws recorded after the buffers are known, with what the staging held for them then; at
+// their submission the same bytes are read again and both are logged ("GUI al grabar / al enviar"), to see which of
+// the two moments has the draw's geometry.
+struct GuiNote {
+    const CommandList* list;
+    uint64_t ioff;
+    int count, base;
+    uint16_t idx[6];
+    float v[6];  // xyz of the first two vertices the first index names
+    bool done;
+};
+std::mutex g_gui_notes_mutex;
+std::vector<GuiNote> g_gui_notes;
+bool gui_read(uint64_t ioff, int count, int base, uint16_t* idx, float* v) {
+    const uint8_t *vs = nullptr, *is = nullptr;
+    size_t vcap = 0, icap = 0;
+    if (!gui_staging_now(&vs, &vcap, &is, &icap) || ioff + 12 > icap) return false;
+    memcpy(idx, is + ioff, 12);
+    const int64_t first = int64_t{base} + idx[0];
+    if (first < 0 || (first + 2) * 20 > static_cast<int64_t>(vcap)) return false;
+    memcpy(v, vs + first * 20, 12);
+    memcpy(v + 3, vs + (first + 1) * 20, 12);
+    return true;
+}
+void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex) {
+    std::lock_guard<std::mutex> lock(g_gui_notes_mutex);
+    if (g_gui_notes.size() >= 24) return;
+    GuiNote n{list, index_offset, count, base_vertex, {}, {}, false};
+    if (!gui_read(index_offset, count, base_vertex, n.idx, n.v)) return;
+    g_gui_notes.push_back(n);
+}
+void gui_compare(const std::vector<const CommandList*>& lists) {
+    std::lock_guard<std::mutex> lock(g_gui_notes_mutex);
+    for (GuiNote& n : g_gui_notes) {
+        if (n.done || std::find(lists.begin(), lists.end(), n.list) == lists.end()) continue;
+        n.done = true;
+        uint16_t idx[6] = {};
+        float v[6] = {};
+        const bool ok = gui_read(n.ioff, n.count, n.base, idx, v);
+        NVN_LOG("GUI al grabar / al enviar: +%#llx n %d base %d | índices %u %u %u %u / %u %u %u %u | vértice %.1f,%.1f,%.1f "
+                "%.1f,%.1f,%.1f / %.1f,%.1f,%.1f %.1f,%.1f,%.1f%s\n",
+                static_cast<unsigned long long>(n.ioff), n.count, n.base, n.idx[0], n.idx[1], n.idx[2], n.idx[3], idx[0],
+                idx[1], idx[2], idx[3], n.v[0], n.v[1], n.v[2], n.v[3], n.v[4], n.v[5], v[0], v[1], v[2], v[3], v[4], v[5],
+                ok ? "" : " (sin staging al enviar)");
+    }
 }
 bool gui_staging_off() {
     static const bool off = NVN_FLAG("sin_copia_gui");

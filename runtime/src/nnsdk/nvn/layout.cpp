@@ -116,6 +116,18 @@ TextureLayout compute_layout(uint32_t width, uint32_t height, uint32_t depth, ui
 // y los bloques van por filas y luego por cortes.
 namespace {
 
+// MH Stories 3 (Switch 2): the game's textures put the 32 sectors of a GOB in another order. Byte (x, y) of a GOB, x in
+// 0..63, y in 0..7, is at (x/32)*256 + (y/4)*128 + ((x/16)%2)*64 + ((y/2)%2)*32 + (y%2)*16 + x%16, where the Tegra X1's
+// is (x/32)*256 + (y/2)*64 + ((x/16)%2)*32 + (y%2)*16 + x%16. Found on its own textures (the health warning, a 1920x1080
+// BC1 with 1-GOB blocks, and a 1024x512 BC7 with 16-GOB ones; 0.26z5's dumps): with the X1's order, every 2D image came
+// out speckled (sectors swapped inside each GOB), with this one they are clean. WriteTexels and ReadTexels use the same
+// order, so what the game writes through them reads back the same either way. <data>/gob_maxwell (when the first texture
+// is unswizzled): the X1's order.
+bool gob_ampere() {
+    static const bool ampere = !NVN_FLAG("gob_maxwell");
+    return ampere;
+}
+
 struct Swizzle {
     uint32_t row_bytes, gobs_per_row, bh, bd;
     size_t block_size, block_row_size, slice_size;
@@ -131,13 +143,15 @@ struct Swizzle {
     size_t row(uint32_t y, uint32_t z) const {
         const uint32_t in_y = y % kGobHeight;
         return size_t{z / bd} * slice_size + size_t{y / (kGobHeight * bh)} * block_row_size +
-               (size_t{z % bd} * bh + (y / kGobHeight) % bh) * kGobSize + (in_y / 2) * 64 + (in_y % 2) * 16;
+               (size_t{z % bd} * bh + (y / kGobHeight) % bh) * kGobSize +
+               (ampere ? (in_y / 4) * 128 + ((in_y / 2) % 2) * 32 : (in_y / 2) * 64) + (in_y % 2) * 16;
     }
     // Lo que añade el byte x (múltiplo de 16) a su fila: su GOB en x y su sector (fórmula de la Tegra para in_x).
     size_t column(uint32_t x) const {
         const uint32_t in_x = x % kGobWidth;
-        return size_t{x / kGobWidth} * block_size + (in_x / 32) * 256 + ((in_x % 32) / 16) * 32;
+        return size_t{x / kGobWidth} * block_size + (in_x / 32) * 256 + ((in_x % 32) / 16) * (ampere ? 64 : 32);
     }
+    bool ampere = gob_ampere();
 };
 
 // La caja de bloques entre la disposición Tegra (tiled) y la lineal, por trozos de sector: el mismo recorrido en los
@@ -188,7 +202,8 @@ size_t count_zero_chunks(const uint8_t* p, size_t size) {
     return zeros;
 }
 
-// Por GOBs enteros: cada fila de 64 bytes de un GOB son sus 4 sectores de 16 en +0, +32, +256 y +288 (column() con
+// Por GOBs enteros: cada fila de 64 bytes de un GOB son sus 4 sectores de 16 en +0, +32, +256 y +288 (+0, +64, +256, +320
+// con gob_ampere) (column() con
 // in_x = 0, 16, 32, 48), cuatro copias fijas de 16 bytes; solo la cola de la fila (menos de un GOB) va trozo a trozo.
 // Antes cada trozo de 16 bytes era un memcpy de tamaño variable (una llamada) con su column(): al cargar el selector de
 // personaje se subían 47 MB de texturas en un envío (3 millones de llamadas).
@@ -200,6 +215,7 @@ void deswizzle_rows(const LevelLayout& level, uint32_t bpb, const uint8_t* src, 
                     size_t row_end, size_t* zero_chunks) {
     const Swizzle s(level, bpb);
     const uint32_t full = s.row_bytes / kGobWidth;  // GOBs enteros de cada fila
+    const size_t second = s.ampere ? 64 : 32;        // el segundo sector de la fila (gob_ampere)
     size_t zeros = 0;
     if (!level.height_blocks) return;
     row_end = std::min(row_end, size_t{std::max(level.depth, 1u)} * level.height_blocks);
@@ -210,9 +226,9 @@ void deswizzle_rows(const LevelLayout& level, uint32_t bpb, const uint8_t* src, 
         const uint8_t* gob = in;
         for (uint32_t g = 0; g < full; g++, gob += s.block_size, out += kGobWidth) {
             zeros += copy16(out, gob);
-            zeros += copy16(out + 16, gob + 32);
+            zeros += copy16(out + 16, gob + second);
             zeros += copy16(out + 32, gob + 256);
-            zeros += copy16(out + 48, gob + 288);
+            zeros += copy16(out + 48, gob + 256 + second);
         }
         for (uint32_t x = full * kGobWidth; x < s.row_bytes; x += 16, out += 16) {
             const uint32_t n = std::min<uint32_t>(16, s.row_bytes - x);

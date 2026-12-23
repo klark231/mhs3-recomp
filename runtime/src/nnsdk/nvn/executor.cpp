@@ -8115,6 +8115,8 @@ bool Executor::bc_gpu_decode(const Texture& t, const LevelLayout& lv, VkBuffer b
 bool Executor::unswizzle_on_gpu() {
 #ifdef HAVE_deswizzle_SPV
     if (!NVN_FLAG("gpu_unswizzle")) return false;
+    // deswizzle.comp has the Tegra X1's order inside a GOB; the game's (layout.cpp, gob_ampere) is another: on the CPU.
+    if (!NVN_FLAG("gob_maxwell")) return false;
     if (!unswizzle_setup_done_) {
         unswizzle_setup_done_ = true;
         VkContext* c = vk();

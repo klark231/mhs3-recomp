@@ -521,8 +521,12 @@ bool gui_buffers(uint64_t* vertices, uint64_t* indices);
 bool gui_staging_off();
 // The GUI's staging now (its allocator): vertices and indices, with their capacities. false if there is none.
 bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t** indices, size_t* index_cap);
-// <data>/copia_gui_envio: the whole staging per list at submission (0.26z4) instead of each draw's bytes when recorded.
+// How the GUI's bytes reach its draws: the whole staging per list at submission (0.26z4, the default again in 0.26z6:
+// the menus came out whole on most frames) or, with <data>/copia_gui_al_grabar, each draw's bytes when it is recorded
+// (0.26z5: most quads came out in the wrong place, its vertices not written yet when the draw is recorded).
 bool gui_copy_at_submit();
+// DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
+void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 // solapar_frame (queue.cpp, el sync de nvnWindowAcquireTexture): espera solo a que el ejecutor haya reproducido ese envío
 // (lo que leía de la memoria del juego ya está copiado), no a que la GPU lo termine. false si vence el plazo.
