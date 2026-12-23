@@ -38,6 +38,7 @@ add_library(nnsdk SHARED
   src/nnsdk/libc.cpp
   src/nnsdk/mem.cpp
   src/nnsdk/movie.cpp
+  src/nnsdk/movie_nx2.cpp
   src/nnsdk/oe.cpp
   src/nnsdk/swkbd.cpp
   src/nnsdk/teclado_android.cpp

@@ -914,6 +914,10 @@ final class SettingsMenu {
                 tr("Cutscene videos decoded by the phone's video hardware instead of the CPU. Lighter on the CPU; on some "
                         + "phones the first frame of a video showed black. Takes effect on the next video.", "过场视频使用手机的视频硬件解码而不是 CPU。CPU 负担更小；部分手机视频第一帧会显示黑屏。下一个视频生效。"),
                 "video_hw", false);
+        flag(tr("Skip videos", "跳过视频"),
+                tr("The opening logos and cutscene videos end at once instead of playing. Use it if a video stays black "
+                        + "or the game waits on one forever. Takes effect on the next video.", "开场标志和过场视频直接结束而不播放。如果视频一直黑屏或游戏卡在视频上可以打开。下一个视频生效。"),
+                "saltar_videos", false);
         shaderPack();
     }
 
@@ -2379,7 +2383,7 @@ final class SettingsMenu {
         "resolution_576", "resolution_648", "resolution_720", "sin_precalentado", "no_driver_cache", "sin_pipelines_async", "pipeline_threads_1", "pipeline_threads_2",
         "pipeline_threads_3", "pipeline_threads_6", "async_present", "gpu_unswizzle", "no_shader_record", "no_shader_warmup",
         "migas", "capture_button", "capture_button_on", "fg_builtin", "fg_target_60", "fg_target_90", "fg_target_120", "sombras_minima", "sombras_dos_cascadas", "sombras_una_cascada", "sombras_lejanas_alternas", "no_quad_derivatives", "no_return_mali", "sin_area", "sin_store_ops", "sin_clear_diferido", "sin_shuffle_qualcomm", "sin_return_qualcomm", "sin_spirv_opt", "sin_entradas_enteras", "short_subgroups", "no_robust", "perf_stats", "sin_prepase", "mali_subgroups", "robusto", "aspect_stretch", "hud_stretch", "hud_spread", "no_bc_astc", "bc_on_cpu", "sync_astc", "astc_cache_in_data_folder", "barreras_justas", "barrier_bits", "sin_aplazar_graficos", "no_adpf", "low_memory", "memory_saver", "memory_saver_balanced", "memory_saver_strong", "shader_warmup_fast", "sin_bindless_arrays",
-        "sin_afinidad", "video_hw", "registro", "botones_xbox",
+        "sin_afinidad", "video_hw", "saltar_videos", "registro", "botones_xbox",
         "botones_retro", "sin_fps", TV_MODE, SYSTEM_BARS,
     };
 
