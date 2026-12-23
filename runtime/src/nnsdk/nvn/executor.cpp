@@ -6625,12 +6625,14 @@ void Executor::apply(const Command& c) {
                     drop_overlays(v.address, v.size);
                 }
                 copied_.invalidate(v.address, v.size);
-                // Indices copied for this submission from that range (MH Stories 3's GUI rewrites its whole index buffer
-                // here, once per list). Not for the few bytes of per-draw constants (MH Rise: thousands per frame).
-                if (v.size >= 512)
-                    for (auto it = host_index_memo_.begin(); it != host_index_memo_.end();)
-                        it = std::get<0>(it->first) < v.address + v.size && v.address < std::get<0>(it->first) + std::get<1>(it->first)
-                                 ? host_index_memo_.erase(it) : std::next(it);
+                // Indices copied for this submission from that range (MH Stories 3's GUI rewrites them before each of its
+                // draws). Only the copies that start up to 4 MB before it are looked at: the map is sorted by address.
+                if (!host_index_memo_.empty()) {
+                    const uint64_t from = v.address > (4ull << 20) ? v.address - (4ull << 20) : 0;
+                    for (auto it = host_index_memo_.lower_bound({from, 0, INT_MIN});
+                         it != host_index_memo_.end() && std::get<0>(it->first) < v.address + v.size;)
+                        it = v.address < std::get<0>(it->first) + std::get<1>(it->first) ? host_index_memo_.erase(it) : std::next(it);
+                }
                 drop_bindless(v.address, v.size);
             } else if constexpr (std::is_same_v<T, cmd::BindImage>) {
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
@@ -7426,6 +7428,29 @@ void Executor::upload(Texture& t) {
                 }
             }
             if (count_zeros && zeros * 100 > linear_size / 16) astc_missing = std::max<int>(astc_missing, static_cast<int>(level));
+            // DEPURACIÓN (MH Stories 3: noisy text, blocky logos): the first big BC1/BC7 textures, level 0, as the game has
+            // them (.tiled) and as unswizzled here (.raw), to check the layout offline. <data>/sin_volcar_bc: off.
+            if (layer == 0 && level == 0 && lv.width >= 512 && !L.linear &&
+                (t.desc.format == 0x42 || t.desc.format == 0x46 || t.desc.format == 0x4d)) {
+                static int dumped = 0;
+                static const bool off = NVN_FLAG("sin_volcar_bc");
+                if (!off && dumped < 3) {
+                    dumped++;
+                    std::vector<uint8_t> rows(linear_size);
+                    deswizzle_level(lv, bpb, src, rows.data());
+                    // (in <data>/switch2_shaders, which the report carries; the frame captures' folder is trimmed)
+                    const char* data = getenv("NIER_DATA");
+                    const std::string dir = std::string(data ? data : ".") + "/switch2_shaders";
+                    mkdir(dir.c_str(), 0775);
+                    char name[96];
+                    snprintf(name, sizeof name, "bc_%d_f%x_%ux%u_bh%u_rg%u", dumped, t.desc.format, lv.width, lv.height,
+                             lv.block_height_gobs, lv.row_gobs);
+                    if (FILE* f = fopen((dir + "/" + name + ".tiled").c_str(), "wb")) fwrite(src, 1, lv.size, f), fclose(f);
+                    if (FILE* f = fopen((dir + "/" + name + ".raw").c_str(), "wb")) fwrite(rows.data(), 1, rows.size(), f), fclose(f);
+                    NVN_LOG("volcado %s: %zu bytes tal cual, %zu en filas (%u x %u bloques de %u bytes), flags 0x%x, %d niveles\n",
+                            name, lv.size, linear_size, lv.width_blocks, lv.height_blocks, bpb, t.desc.flags, t.desc.levels);
+                }
+            }
             if (t.bcn) {
                 if (!decode_level(t, lv, a.data, level, layer, regions, bc_gpu ? a.buffer : VK_NULL_HANDLE, a.offset)) return;
                 continue;

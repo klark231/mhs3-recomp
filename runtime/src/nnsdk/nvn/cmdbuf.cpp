@@ -750,15 +750,48 @@ void nvnCommandBufferSetSamplerPool(void* cmd, const void* pool) {
 // replay writes them in their place in the order. Copied into the GPU buffers at submission (0.26z2), the bytes were
 // those of the latest frame by the time the replay, on its own thread and later, read them: the GUI jumped around.
 namespace {
-void gui_draw(void* cmd, int type, uint64_t indices) {
-    if (type != 1 || nvn::gui_staging_off()) return;
+// 0.26z5: per draw, when it is recorded. The staging at submission was not the draws' (the draws of one frame read index
+// values numbered for another batch: "32 33 34 35" at base vertex 100, then "36 37 38 39" at 104), so the GUI still
+// jumped. Now each GUI draw carries the bytes it reads, taken from the staging as it is when the draw is recorded: its
+// indices, and the vertices they name (stride 20). <data>/copia_gui_envio: the 0.26z4 copy per list at submission.
+void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex) {
+    if (type != 1 || count <= 0 || nvn::gui_staging_off()) return;
     uint64_t gv = 0, gi = 0;
     if (!nvn::gui_buffers(&gv, &gi) || indices < gi || indices >= gi + 0x40000) return;
     CommandList* list = recording(cmd);
-    if (!list || list->gui_update >= 0) return;
-    list->gui_update = static_cast<int>(list->commands.size());
-    add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
-    add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+    if (!list) return;
+    if (nvn::gui_copy_at_submit()) {
+        if (list->gui_update >= 0) return;
+        list->gui_update = static_cast<int>(list->commands.size());
+        add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
+        add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+        return;
+    }
+    const uint8_t *vs = nullptr, *is = nullptr;
+    size_t vcap = 0, icap = 0;
+    if (!nvn::gui_staging_now(&vs, &vcap, &is, &icap)) return;
+    const uint64_t ioff = indices - gi, ibytes = static_cast<uint64_t>(count) * 2;
+    if (ioff + ibytes > icap) return;
+    const auto* idx = reinterpret_cast<const uint16_t*>(is + ioff);
+    uint32_t lo = 0xffff, hi = 0;
+    for (int k = 0; k < count; k++)
+        if (idx[k] != 0xffff) lo = std::min<uint32_t>(lo, idx[k]), hi = std::max<uint32_t>(hi, idx[k]);
+    void* icopy = list->inline_data(ibytes);
+    memcpy(icopy, idx, ibytes);
+    add(*list, cmd::UpdateBuffer{indices, static_cast<uint32_t>(ibytes), icopy});
+    if (lo > hi) return;  // only restarts
+    const int64_t first = static_cast<int64_t>(base_vertex) + lo, last = static_cast<int64_t>(base_vertex) + hi;
+    constexpr int64_t kStride = 20;
+    if (first < 0 || (last + 1) * kStride > static_cast<int64_t>(vcap)) return;
+    const size_t vbytes = static_cast<size_t>((last - first + 1) * kStride);
+    void* vcopy = list->inline_data(vbytes);
+    memcpy(vcopy, vs + first * kStride, vbytes);
+    add(*list, cmd::UpdateBuffer{gv + static_cast<uint64_t>(first * kStride), static_cast<uint32_t>(vbytes), vcopy});
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 6)
+        NVN_LOG("GUI: draw de %d índices (+%#llx, base %d) con sus bytes al grabarse: %u %u %u %u, vértices %lld-%lld\n", count,
+                static_cast<unsigned long long>(ioff), base_vertex, idx[0], count > 1 ? idx[1] : 0, count > 2 ? idx[2] : 0,
+                count > 3 ? idx[3] : 0, static_cast<long long>(first), static_cast<long long>(last));
 }
 }  // namespace
 
@@ -766,13 +799,13 @@ void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) 
     record(cmd, cmd::Draw{primitive, -1, count, first, 0, 0, 0, 1});
 }
 void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count, uint64_t indices) {
-    gui_draw(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, 0);
     nvn::probe_indices("grabado", indices, type, count, 0);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
-    gui_draw(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
 }
@@ -788,7 +821,7 @@ void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, i
             NVN_LOG("sonda índices: DrawElementsInstanced llamado desde %p (lr), índices %#llx\n", __builtin_return_address(0),
                     static_cast<unsigned long long>(indices));
     }
-    gui_draw(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
 }

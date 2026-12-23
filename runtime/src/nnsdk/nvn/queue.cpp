@@ -194,7 +194,7 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_copia_gui");
     if (off) return;
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
-        gui_staging_fill(lists);
+        if (nvn::gui_copy_at_submit()) gui_staging_fill(lists);  // otherwise each draw carries its bytes (cmdbuf.cpp)
         return;
     }
     // Learn the GPU buffers once.
@@ -244,6 +244,20 @@ bool gui_buffers(uint64_t* vertices, uint64_t* indices) {
     *vertices = g_gui_vb.load(std::memory_order_relaxed);
     *indices = g_gui_ib.load(std::memory_order_relaxed);
     return *vertices && *indices;
+}
+bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t** indices, size_t* index_cap) {
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return false;
+    *vertices = *reinterpret_cast<const uint8_t* const*>(alloc + 0x18);
+    *indices = *reinterpret_cast<const uint8_t* const*>(alloc + 0x30);
+    *vertex_cap = std::min<size_t>(*reinterpret_cast<const uint32_t*>(alloc + 0x20), 0x100000);
+    *index_cap = std::min<size_t>(*reinterpret_cast<const uint32_t*>(alloc + 0x38), 0x40000);
+    return *vertices && *indices;
+}
+bool gui_copy_at_submit() {
+    static const bool at_submit = NVN_FLAG("copia_gui_envio");
+    return at_submit;
 }
 bool gui_staging_off() {
     static const bool off = NVN_FLAG("sin_copia_gui");
