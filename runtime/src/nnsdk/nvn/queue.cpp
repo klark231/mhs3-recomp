@@ -230,13 +230,6 @@ nvn::Boolean nvnEventInitialize(void* event, const EventBuilderDesc* b) {
 void nvnEventFinalize(void* event) { g_events.destroy(event); }
 uint32_t nvnEventGetValue(const void* event) {
     Event* e = g_events.get(event);
-    {  // DEPURACIÓN: whether the game's CPU polls events (and which, from where), the first 24
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 24)
-            NVN_LOG("nvnEventGetValue: evento %p (valor en %p) = %u desde %p\n", event,
-                    e ? static_cast<void*>(e->value) : nullptr, e ? __atomic_load_n(e->value, __ATOMIC_ACQUIRE) : 0,
-                    __builtin_return_address(0));
-    }
     return e ? __atomic_load_n(e->value, __ATOMIC_ACQUIRE) : 0;
 }
 // NVNeventSignalMode: WRITE 0, ADD 1. Desde la CPU, al momento.

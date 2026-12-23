@@ -1016,22 +1016,10 @@ void nvnCommandBufferWaitSync(void*, const void*) {}
 // Eventos: la señal escribe o suma el valor al reproducir, en su sitio del orden (como ReportValue); la espera para la
 // reproducción hasta que el valor cumple la condición (lo cambia la CPU con nvnEventSignal o una señal anterior).
 void nvnCommandBufferSignalEvent(void* cmd, const void* event, int mode, int location, int flags, uint32_t value) {
-    {  // DEPURACIÓN: the arguments as the game passes them (NVN2 may lay them out otherwise), the first 24
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 24)
-            NVN_LOG("SignalEvent args: evento %p (valor en %p) modo %d location %d flags %d valor %u desde %p\n", event,
-                    static_cast<void*>(nvn::event_value(event)), mode, location, flags, value, __builtin_return_address(0));
-    }
     uint32_t* p = nvn::event_value(event);
     if (p) record(cmd, cmd::Event{p, mode, value, false});
 }
 void nvnCommandBufferWaitEvent(void* cmd, const void* event, int mode, uint32_t value) {
-    {  // DEPURACIÓN: as SignalEvent's, the first 24
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 24)
-            NVN_LOG("WaitEvent args: evento %p (valor en %p) modo %d valor %u desde %p\n", event,
-                    static_cast<void*>(nvn::event_value(event)), mode, value, __builtin_return_address(0));
-    }
     uint32_t* p = nvn::event_value(event);
     if (p) record(cmd, cmd::Event{p, mode, value, true});
 }

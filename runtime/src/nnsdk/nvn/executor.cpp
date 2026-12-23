@@ -17585,6 +17585,28 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
     }
 
+    {  // DEPURACIÓN: the uniform banks a compute reads directly (c3.. = uniform 0..), first 2 dispatches of each shader,
+       // at most 64 shaders. MH Stories 3's tonemap LUT (064ff972e365dc66, 64x64x64) comes out exactly zero:
+       // its output is exp2(..) * c3[0].w + c3[0].y, so c3 at its one dispatch must have been zero or unbound.
+        static std::unordered_map<uint64_t, int> seen;
+        int* n = cs && (seen.size() < 64 || seen.count(cs->print)) ? &seen[cs->print] : nullptr;
+        if (n && *n < 2) {
+            ++*n;
+            for (const Resource& r : cs->shader.resources) {
+                if (r.kind != Resource::UniformBuffer || r.cbuf_index < kUniformBankBase) continue;
+                const int k = static_cast<int>(r.cbuf_index - kUniformBankBase);
+                const BufferRange u = k < kMaxUniforms ? sb.uniforms[k] : BufferRange{};
+                std::string vals;
+                char b[24];
+                if (u.address)
+                    for (uint64_t i = 0; i < std::min<uint64_t>(u.size / 4, 12); i++)
+                        snprintf(b, sizeof b, " %.4g", reinterpret_cast<const float*>(u.address)[i]), vals += b;
+                NVN_LOG("compute %016llx (%u %u %u) frame %llu lee c%u: %#llx+%llu%s\n", static_cast<unsigned long long>(cs->print),
+                        x, y, z, static_cast<unsigned long long>(frame_), r.cbuf_index, static_cast<unsigned long long>(u.address),
+                        static_cast<unsigned long long>(u.size), u.address ? vals.c_str() : " SIN ENLAZAR");
+            }
+        }
+    }
     struct Bound {
         const Resource* r;
         Texture* tex;

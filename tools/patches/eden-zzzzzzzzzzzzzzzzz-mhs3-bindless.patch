@@ -376,7 +376,79 @@
          case 0xf6c: { // TXD through a handle in a uniform register (40..45): MH Stories 3's sprite and UI pixel shaders,
              // which build their own gradients with SHFL/FSWZADD. Lowered as the bindless form of 0xb6c: the handle and the
              // coordinates to R250.., then Maxwell's TXD.B. Bit 91 (not in NAK's TXD encoding) is set in every one seen and
-@@ -1659,6 +1855,20 @@
+@@ -1485,11 +1681,17 @@
+             break;
+         }
+         case 0x3c4: { // REDUX.SUM/OR/MIN/MAX.U32 over the actual active lanes.
++            // Bit 73 (.S32) only for MIN/MAX: the lanes are compared as unsigned with the sign bit flipped, so the
++            // inactive-lane identities (0 / ~0) and the unsigned min/max below stay right; dest flips back at the end.
+             const u32 source = insn.Bits(24, 8);
+-            if (dest >= 63 || insn.words[1] || (insn.words[2] != 0xc000 && insn.words[2] != 0x4000 && insn.words[2] != 0x10000 && insn.words[2] != 0x14000) || native_predicate != 7)
++            const bool signed_minmax = (insn.words[2] & 0x200U) != 0;
++            const u32 mode = insn.words[2] & ~0x200U;
++            if (dest >= 63 || insn.words[1] || (mode != 0xc000 && mode != 0x4000 && mode != 0x10000 && mode != 0x14000) ||
++                (signed_minmax && mode != 0x10000 && mode != 0x14000) || native_predicate != 7)
+                 return fail(index, "native warp sum mode");
++            const u64 flip_sign = 0x0400000000070000ULL | (u64{2} << 53) | (u64{0x80000000U} << 20);
+             emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));
+-            mov_imm(uniform_register(static_cast<u32>(dest)), insn.words[2] == 0x10000 ? 0xffffffffU : 0U);
++            mov_imm(uniform_register(static_cast<u32>(dest)), mode == 0x10000 ? 0xffffffffU : 0U);
+             for (u32 lane = 0; lane < 32; ++lane) {
+                 emit(0xef10000000070000ULL | 251 | (u64{source} << 8) | (u64{lane} << 20) |
+                     (u64{1} << 28) | (u64{1} << 29) | (u64{31} << 34) | (u64{7} << 48));
+@@ -1497,17 +1699,20 @@
+                 emit(0x0400000000070000ULL | 252 | (u64{252} << 8) | (u64{1} << 20));
+                 emit(0x5c10000000070000ULL | 252 | (u64{255} << 8) | (u64{252} << 20) | (u64{1} << 48));
+                 emit(0x5c40000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) |
+-                     (insn.words[2] == 0x10000 ? (u64{1} << 40) | (u64{1} << 41) : 0) | (u64{7} << 48));
+-                if (insn.words[2] == 0x4000) {
++                     (mode == 0x10000 ? (u64{1} << 40) | (u64{1} << 41) : 0) | (u64{7} << 48));
++                if (signed_minmax) emit(flip_sign | 251 | (u64{251} << 8));
++                if (mode == 0x4000) {
+                     emit(0x5c40000000070000ULL | (uniform_register(static_cast<u32>(dest))) | (u64{uniform_register(static_cast<u32>(dest))} << 8) |
+                          (u64{251} << 20) | (u64{1} << 41) | (u64{7} << 48));
+-                } else if (insn.words[2] == 0x10000 || insn.words[2] == 0x14000) {
++                } else if (mode == 0x10000 || mode == 0x14000) {
+                     emit(0x5c20000000070000ULL | (uniform_register(static_cast<u32>(dest))) | (u64{uniform_register(static_cast<u32>(dest))} << 8) |
+-                         (u64{251} << 20) | (u64{7} << 39) | (u64{insn.words[2] == 0x14000} << 42));
++                         (u64{251} << 20) | (u64{7} << 39) | (u64{mode == 0x14000} << 42));
+                 } else {
+                     emit(0x5c10000000070000ULL | (uniform_register(static_cast<u32>(dest))) | (u64{uniform_register(static_cast<u32>(dest))} << 8) | (u64{251} << 20));
+                 }
+             }
++            if (signed_minmax)
++                emit(flip_sign | uniform_register(static_cast<u32>(dest)) | (u64{uniform_register(static_cast<u32>(dest))} << 8));
+             break;
+         }
+         case 0xf8c: { // ATOMS.POPC.INC.32 with no returned value: one increment per active lane.
+@@ -1527,10 +1732,12 @@
+         case 0x38c: { // ATOMS.ADD/MIN/MAX/OR.U32, naturally aligned shared byte offset.
+             const u32 offset = insn.Bits(40, 24);
+             const u32 operation = insn.Bits(87, 4);
+-            if ((operation != 0 && operation != 1 && operation != 2 && operation != 6) ||
+-                insn.words[2] != (operation << 23) || (offset & 3))
++            // Type at 73..75: U32 or S32 (S32 MIN/MAX in the exposure histograms); Maxwell ATOMS takes it at 28..29.
++            const u32 type = insn.Bits(73, 3);
++            if ((operation != 0 && operation != 1 && operation != 2 && operation != 6) || type > 1 ||
++                (insn.words[2] & ~0xe00U) != (operation << 23) || (offset & 3))
+                 return fail(index, "native shared atomic mode");
+-            emit(0xec00000000000000ULL | predicate | dest |
++            emit(0xec00000000000000ULL | predicate | dest | (u64{type} << 28) |
+                 (u64{insn.Bits(24, 8)} << 8) | (u64{insn.Bits(32, 8)} << 20) |
+                 (u64{offset >> 2} << 30) | (u64{operation} << 52));
+             break;
+@@ -1612,8 +1819,8 @@
+             const bool strong = (insn.words[2] & ~0xf00U) == 0x0010a000;
+             const u32 store_mask = (insn.words[2] >> 8) & 15;
+             if ((!strong && (insn.words[2] & ~0xf00U) != 0x00100000) || (store_mask != 15 && store_mask != 1) ||
+-                (dimension != 3 && dimension != 4 && dimension != 5) ||
+-                binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) || data > 252 || coordinate > (dimension == 3 ? 253U : 252U))
++                dimension > 5 || binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) || data > 252 ||
++                coordinate > (dimension <= 1 ? 254U : dimension <= 3 ? 253U : 252U))  // 1D/buffer: 1, 1D array/2D: 2, else 3
+                 return fail(index, "native formatted surface store mode");
+             const bool bindless = result.required_texture_buffer != ~0U && result.required_texture_buffer != binding;
+             if (bindless) {
+@@ -1659,6 +1866,20 @@
              const u32 shift = opcode == 0xa19 ? materialize(2, 0, 251, false, false) :
                                opcode == 0xc19 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
              const bool right = insn.Bits(76, 1) != 0, high_result = insn.Bits(80, 1) != 0;
@@ -397,7 +469,7 @@
              if ((opcode != 0xa19 && insn.words[1] > 255) || shift == ~0U ||
                  (opcode == 0xa19 && insn.Bits(62, 2)) || insn.Bits(73, 2) != 3 ||
                  (insn.words[2] & ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) != 0x00000600U ||
-@@ -1886,9 +2096,16 @@
+@@ -1886,9 +2107,16 @@
                  // negate in bit 67): when it is false the load returns zero. The default (0) is PT.
                  load_predicate = descriptor_address ? 0U : insn.Bits(64, 4);
                  if ((!descriptor_address && (insn.words[2] & ~(0xe00U | 0x04000000U | 0x2000U | 0xfU)) != 0x081e8100) ||
@@ -415,7 +487,7 @@
                  if (descriptor_address) {
                      if ((address & 1) || address + 2 > reserved_register)
                          return fail(index, "native descriptor load address pair");
-@@ -2263,11 +2480,11 @@
+@@ -2263,11 +2491,11 @@
              emit(0xef98000000000000ULL | predicate);
              break;
          case 0x91a: { // Native scoreboard waits; synchronous copies have no outstanding groups.
@@ -430,7 +502,7 @@
              if (scoreboard == 0x8000) emit(0xef98000000000000ULL | predicate);
              break;
          }
-@@ -2802,8 +3019,16 @@
+@@ -2802,8 +3030,16 @@
              }
              if (insn.words[1] != 0x5410 && insn.words[1] != 0x5432 &&
                  insn.words[1] != 0x7610 && insn.words[1] != 0x7632) {
@@ -449,7 +521,7 @@
                  const u32 a = insn.Bits(24, 8), b = insn.Bits(64, 8);
                  for (u32 byte = 0; byte < 4; ++byte) {
                      const u32 selector = (insn.words[1] >> (byte * 4)) & 7;
-@@ -2835,11 +3060,13 @@
+@@ -2835,11 +3071,13 @@
              }
              break;
          }
@@ -465,7 +537,7 @@
                   (u64{insn.Bits(80, 1)} << 44) | (u64{insn.Bits(63, 1)} << 45) |
                   (u64{insn.Bits(62, 1)} << 49));
              break;
-@@ -2872,15 +3099,20 @@
+@@ -2872,15 +3110,20 @@
              break;
          }
          case 0x387: case 0x983: { // Scalar local spills with register-relative byte offsets.
@@ -491,7 +563,7 @@
              break;
          }
          case 0x883: { // UP2UR with UP0 selected and a zero merge source.
-@@ -3339,7 +3571,8 @@
+@@ -3339,7 +3582,8 @@
              break;
          }
          case 0x211: case 0x811: case 0xc11: { // LEA with a register, immediate, or uniform base.
@@ -501,7 +573,7 @@
                  return fail(index, "native uniform effective address mode");
              if (opcode == 0x211 && !(insn.words[1] & ~0xffU) && (insn.words[2] & ~(0x0780f800U | 0xffU)) == 0x000f0400U && !insn.Bits(62, 2)) {
                  const u32 base_high = insn.Bits(32, 8);
-@@ -3366,13 +3599,15 @@
+@@ -3366,13 +3610,15 @@
              }
              if (insn.Bits(80, 1)) {
                  if (insn.Bits(72, 1) || insn.Bits(74, 1) || insn.Bits(81, 3) != 7 ||
@@ -519,7 +591,7 @@
                  break;
              }
              if (opcode == 0x211 && (insn.words[2] & ~0x000ef800U) == 0x078000ffU &&
-@@ -3392,7 +3627,7 @@
+@@ -3392,7 +3638,7 @@
              if (opcode == 0x811) { mov_imm(251, insn.words[1]); b = 251; }
              emit(base(0x5c18000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
                   (u64{b} << 20) | (u64{insn.Bits(75, 5)} << 39) |
@@ -528,7 +600,7 @@
              break;
          }
          case 0x210: case 0x810: case 0xa10: case 0xc10: { // IADD3, including a uniform second source.
-@@ -3813,6 +4048,10 @@
+@@ -3813,6 +4059,10 @@
              break;
          }
          case 0x942: { // Cancel every inner scope before an exit that reaches the outer sync.
@@ -539,7 +611,7 @@
              if (std::ranges::find(validated_barrier_cancellations, index) != validated_barrier_cancellations.end()) break;
              // A BREAK (optionally conditional) out of the innermost PBK scope only drops that scope's
              // token; the threads then branch past its BSYNC, and an enclosing SYNC scope pops the
-@@ -4005,6 +4244,10 @@
+@@ -4005,6 +4255,10 @@
              break;
          }
          case 0x947: case 0x945: case 0x941: { // BRA / BSSY B0 / BSYNC B0
