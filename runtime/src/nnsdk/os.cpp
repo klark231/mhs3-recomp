@@ -473,7 +473,7 @@ struct HostMultiWait {
 };
 
 struct HostHolder {
-    enum Kind : uint8_t { None, Event, SystemEvent, Thread, Timer } kind = None;
+    enum Kind : uint8_t { None, Event, SystemEvent, Thread, Timer, Semaphore } kind = None;
     const void* object = nullptr;
     MultiWaitType* owner = nullptr;
     uintptr_t user_data = 0;
@@ -1140,6 +1140,13 @@ bool holder_signaled(const HostHolder& h, int64_t now, int64_t* wake) {
             pthread_mutex_unlock(&t.lock.m);
             return s;
         }
+        case HostHolder::Semaphore: {  // con cuenta: sin tomarla (quien recibe el holder la toma)
+            HostSemaphore& sem = g_semaphores.get(const_cast<void*>(h.object));
+            pthread_mutex_lock(&sem.lock.m);
+            const bool s = sem.count > 0;
+            pthread_mutex_unlock(&sem.lock.m);
+            return s;
+        }
         case HostHolder::None:
             break;
     }
@@ -1502,6 +1509,7 @@ void ReleaseSemaphore(SemaphoreType* s, int count) {
     sem.count = std::min(sem.count + std::max(count, 0), sem.max);
     count > 1 ? pthread_cond_broadcast(&sem.cond.c) : pthread_cond_signal(&sem.cond.c);
     pthread_mutex_unlock(&sem.lock.m);
+    notify_any();  // un MultiWait con el semáforo (el hilo de syncs de vídeo de MH Stories 3, main+0x3ed2640)
 }
 void ReleaseSemaphore(SemaphoreType* s) { ReleaseSemaphore(s, 1); }
 // Catherine: Full Body la mira antes de esperar en el semáforo de su hilo de carga.
@@ -1590,6 +1598,7 @@ void InitializeMultiWaitHolder(MultiWaitHolderType* h, EventType* e) { init_hold
 void InitializeMultiWaitHolder(MultiWaitHolderType* h, SystemEventType* e) { init_holder(h, HostHolder::SystemEvent, e); }
 void InitializeMultiWaitHolder(MultiWaitHolderType* h, ThreadType* t) { init_holder(h, HostHolder::Thread, t); }
 void InitializeMultiWaitHolder(MultiWaitHolderType* h, TimerEventType* e) { init_holder(h, HostHolder::Timer, e); }
+void InitializeMultiWaitHolder(MultiWaitHolderType* h, SemaphoreType* s) { init_holder(h, HostHolder::Semaphore, s); }
 void FinalizeMultiWaitHolder(MultiWaitHolderType* h) { g_holders.erase(h); }
 void LinkMultiWaitHolder(MultiWaitType* w, MultiWaitHolderType* h) {
     HostMultiWait& mw = g_multiwaits.get(w);
@@ -1604,6 +1613,12 @@ void UnlinkMultiWaitHolder(MultiWaitHolderType* h) {
     std::lock_guard lock(mw.m);
     std::erase(mw.holders, h);
     holder.owner = nullptr;
+}
+void UnlinkAllMultiWaitHolder(MultiWaitType* w) {
+    HostMultiWait& mw = g_multiwaits.get(w);
+    std::lock_guard lock(mw.m);
+    for (MultiWaitHolderType* h : mw.holders) g_holders.get(h).owner = nullptr;
+    mw.holders.clear();
 }
 void SetMultiWaitHolderUserData(MultiWaitHolderType* h, uintptr_t data) { g_holders.get(h).user_data = data; }
 uintptr_t GetMultiWaitHolderUserData(const MultiWaitHolderType* h) { return g_holders.get(h).user_data; }

@@ -54,6 +54,7 @@
 #include "nnsdk/types.h"
 
 namespace nn::os {
+void InitializeMultiWaitHolder(MultiWaitHolderType* h, SystemEventType* e);
 Result CreateThread(ThreadType* t, ThreadFunction fn, void* arg, void* stack, size_t stack_size, int priority);
 void SetThreadName(ThreadType* type, const char* name);
 }  // namespace nn::os
@@ -270,6 +271,9 @@ bool prop_number(const void* p, const char* key, int64_t* out) {
     if (AMediaFormat_getInt64(f, key, &i64)) return *out = i64, true;
     if (AMediaFormat_getSize(f, key, &sz)) return *out = static_cast<int64_t>(sz), true;
     if (AMediaFormat_getFloat(f, key, &fl)) return *out = static_cast<int64_t>(fl + 0.5f), true;
+    // Android las guarda con otro nombre.
+    if (!strcmp(key, "duration-us") && AMediaFormat_getInt64(f, "durationUs", &i64)) return *out = i64, true;
+    if (!strcmp(key, "video-frame-count") && AMediaFormat_getInt32(f, "frame-count", &i32)) return *out = i32, true;
     return false;
 }
 
@@ -983,6 +987,9 @@ constexpr uint64_t kSyncMagic = 0x434e5953'00000000ull;  // "SYNC"
 std::mutex g_sync_m;
 std::unordered_set<uint64_t> g_pending_syncs;
 std::atomic<uint64_t> g_next_sync{1};
+// nn::syncpt: eventos que esperan un sync (el hilo 'VideoDecoderThread' del juego espera así el frame más antiguo,
+// main+0x3ed2780). Cada SyncPointEventType es un SystemEvent nuestro en su dirección.
+std::unordered_map<uint64_t, std::vector<nn::os::SystemEventType*>> g_sync_waiters;
 
 nn::gs::NativeSyncHandle new_sync() {
     const uint64_t id = g_next_sync++;
@@ -993,6 +1000,11 @@ nn::gs::NativeSyncHandle new_sync() {
 void signal_sync(uint64_t id) {
     std::lock_guard lock(g_sync_m);
     g_pending_syncs.erase(id);
+    auto it = g_sync_waiters.find(id);
+    if (it != g_sync_waiters.end()) {
+        for (nn::os::SystemEventType* e : it->second) nnsdk::signal_system_event(e);
+        g_sync_waiters.erase(it);
+    }
 }
 
 }  // namespace
@@ -1002,6 +1014,46 @@ bool nn::gs::TryWaitNativeSync(const NativeSyncHandle& handle) {
     std::lock_guard lock(g_sync_m);
     return !g_pending_syncs.count(handle.b);
 }
+
+namespace nn::syncpt::sdk {
+
+struct SyncPointEventType;
+struct SyncPointHandle {
+    uint64_t a, b;
+};
+
+Result CreateSyncPointEvent(SyncPointEventType* e) {
+    nnsdk::create_system_event(reinterpret_cast<os::SystemEventType*>(e), false, false);
+    return ResultSuccess;
+}
+void DestroySyncPointEvent(SyncPointEventType* e);
+void InitializeMultiWaitHolder(os::MultiWaitHolderType* h, SyncPointEventType* e) {
+    os::InitializeMultiWaitHolder(h, reinterpret_cast<os::SystemEventType*>(e));
+}
+void CancelSyncPointEvent(SyncPointEventType* e) {
+    auto* ev = reinterpret_cast<os::SystemEventType*>(e);
+    std::lock_guard lock(g_sync_m);
+    for (auto it = g_sync_waiters.begin(); it != g_sync_waiters.end();) {
+        std::erase(it->second, ev);
+        it = it->second.empty() ? g_sync_waiters.erase(it) : std::next(it);
+    }
+    nnsdk::clear_system_event_if_alive(ev);
+}
+void DestroySyncPointEvent(SyncPointEventType* e) { CancelSyncPointEvent(e); }
+// Se señala cuando pasa el sync (enseguida si ya pasó o no es nuestro).
+Result RequestSyncPointEvent(SyncPointEventType* e, const SyncPointHandle& handle) {
+    auto* ev = reinterpret_cast<os::SystemEventType*>(e);
+    std::lock_guard lock(g_sync_m);
+    nnsdk::clear_system_event_if_alive(ev);
+    if (handle.a == kSyncMagic && g_pending_syncs.count(handle.b)) {
+        g_sync_waiters[handle.b].push_back(ev);
+    } else {
+        nnsdk::signal_system_event(ev);
+    }
+    return ResultSuccess;
+}
+
+}  // namespace nn::syncpt::sdk
 
 // ---------------------------------------------------------------------------------------------------------------------
 // nn::codec: pool de imágenes y decoders de vídeo
