@@ -929,9 +929,23 @@ public:
                                 unsigned long core_mask, void* instance);
 };
 
+// El juego lleva compiladas funciones del ThreadManager que leen su objeto: la de destruir un hilo (main+0x3eca840)
+// toma el SdkMutex de +0x28 y recorre la lista de hilos creados (centinela en +0x08: anterior en +0x08, siguiente en
+// +0x10; cada nodo, siguiente en +0x08 y el ThreadType en +0x10). Con un objeto vacío de 1 byte leía memoria ajena,
+// daba vueltas sin fin y el GameThread se quedaba colgado al acabar el primer vídeo (CPU y GPU paradas). Aquí la lista
+// está vacía (los hilos de _StaticCreate no se apuntan: el juego libraría sus nodos con su propio allocator), así que
+// el juego no destruye esos hilos: ya terminaron (lo hace después de WaitThread) y su ThreadType es nuestro.
 ThreadManager* ThreadManager::GetInstance() {
-    static ThreadManager instance;
-    return &instance;
+    alignas(16) static uint8_t storage[0x400];
+    static const bool ready = [] {
+        memset(storage, 0, sizeof storage);
+        uint8_t* sentinel = storage + 0x08;
+        memcpy(storage + 0x08, &sentinel, sizeof sentinel);  // anterior
+        memcpy(storage + 0x10, &sentinel, sizeof sentinel);  // siguiente
+        return true;
+    }();
+    (void)ready;
+    return reinterpret_cast<ThreadManager*>(storage);
 }
 int ThreadManager::_GetThreadPriorityByComponentType(ThreadInfo::ComponentType) { return 16; }
 unsigned long ThreadManager::_GetThreadCoreMaskByComponentType(ThreadInfo::ComponentType) { return 0; }
