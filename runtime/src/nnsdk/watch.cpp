@@ -193,6 +193,18 @@ void debug_trap(uintptr_t address, size_t size) {
     }
 }
 
+// DEPURACIÓN: as debug_trap, but the page is closed to reads too (PROT_NONE): the first access of any kind is logged
+// (the same "[trampa]" line; a read shows as the copy's pc in libc and its caller in lr).
+void debug_trap_access(uintptr_t address) {
+    install_handler();
+    const uintptr_t page = address & ~(kPage - 1);
+    const int i = g_trap_count.load(std::memory_order_relaxed);
+    if (i >= kMaxTraps) return;
+    g_trap_page[i].store(page, std::memory_order_relaxed);
+    g_trap_count.store(i + 1, std::memory_order_release);
+    mprotect(reinterpret_cast<void*>(page), kPage, PROT_NONE);
+}
+
 void init_heap(uintptr_t map, size_t size) {
     const char* data = getenv("NIER_DATA");
     g_enabled = !nnsdk::ini::on("sin_vigilancia");

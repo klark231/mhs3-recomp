@@ -1353,6 +1353,27 @@ static void scan_for_gui_owners() {
         iovec l{&alloc, 8}, r{reinterpret_cast<void*>(slot), 8};
         if (syscall(SYS_process_vm_readv, getpid(), &l, 1, &r, 1, 0) == 8 && alloc) dump_words("asignador de la GUI", alloc, 16);
         else NVN_LOG("asignador de la GUI: *(main+0xc03acf8) = %#llx\n", static_cast<unsigned long long>(alloc));
+        // 0.26z: the allocator works (0.26y): the GUI writes its vertices and indices into CPU staging buffers (+0x18,
+        // +0x30; its constants into +0x48), and its draws read GPU buffers elsewhere. Something must copy staging to GPU
+        // each frame; for the constants it happens. Access traps (reads too) on the first page of each staging buffer,
+        // 15 times each, 30 ms apart: every reader and writer, with its caller (a copy shows memcpy's pc and its caller's lr).
+        uint64_t bases[3] = {};
+        iovec lb{bases, sizeof bases}, rb{reinterpret_cast<void*>(alloc + 0x18), 0x38};
+        uint64_t raw[7] = {};
+        lb = iovec{raw, sizeof raw};
+        if (alloc && syscall(SYS_process_vm_readv, getpid(), &lb, 1, &rb, 1, 0) == static_cast<ssize_t>(sizeof raw)) {
+            bases[0] = raw[0], bases[1] = raw[3], bases[2] = raw[6];  // +0x18, +0x30, +0x48
+            const char* names[3] = {"vértices", "índices", "constantes"};
+            for (int round = 0; round < 15; round++) {
+                for (int b = 0; b < 3; b++) {
+                    if (!bases[b]) continue;
+                    if (round == 0)
+                        NVN_LOG("trampa de acceso: staging de %s de la GUI en %#llx\n", names[b], static_cast<unsigned long long>(bases[b]));
+                    nnsdk::watch::debug_trap_access(bases[b]);
+                }
+                usleep(30000);
+            }
+        }
     }
     return;  // 0.26w answered the rest (no owner holds the buffer objects)
     const uint64_t objects[2] = {0x68921c71d0ull, 0x68921c7310ull};  // vertices, indices (0.26u/0.26v: the same every run)

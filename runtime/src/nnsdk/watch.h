@@ -28,6 +28,7 @@ void before_kernel_write(void* p, size_t size);
 bool watchable(uintptr_t address, size_t size);
 // DEPURACIÓN: la primera escritura en cada página de [address, +size) apunta su instrucción (pc, lr) en el log.
 void debug_trap(uintptr_t address, size_t size);
+void debug_trap_access(uintptr_t address);
 // Las páginas de 4 KB de [address, address + size) que cambiaron desde la última llamada con estas claves (keys: una
 // por página, del que llama; vacío la primera vez): quedan cerradas y se devuelven en tramos (offset, bytes) desde
 // address, para copiarlas justo después.
