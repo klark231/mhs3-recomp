@@ -16,11 +16,20 @@ clone() {  # <folder> <repo> <tag>: shallow clone of a fixed version
 # Eden (GPL-3.0-or-later): only src/shader_recompiler and the headers in src/common, at the commit this port was built
 # and tested with.
 EDEN_COMMIT=060026dc2d1daa749cf0b39378f132f506cbfd93
+# Eden's own server first, then its official GitHub mirror (git.eden-emu.dev answers 403 to GitHub's runners at times).
+EDEN_REMOTES="https://git.eden-emu.dev/eden-emu/eden.git https://github.com/eden-emulator/mirror.git"
 if [ ! -d "$TP/eden" ]; then
   git init -q "$TP/eden"
-  git -C "$TP/eden" remote add origin https://git.eden-emu.dev/eden-emu/eden.git
   git -C "$TP/eden" sparse-checkout set src/shader_recompiler src/common
-  git -C "$TP/eden" fetch -q --depth 1 --filter=blob:none origin "$EDEN_COMMIT"
+  fetched=
+  for url in $EDEN_REMOTES; do
+    for attempt in 1 2 3; do
+      if git -C "$TP/eden" fetch -q --depth 1 --filter=blob:none "$url" "$EDEN_COMMIT"; then fetched=$url; break 2; fi
+      sleep 5
+    done
+    echo "eden: $url failed, trying the next remote" >&2
+  done
+  if [ -z "$fetched" ]; then rm -rf "$TP/eden"; echo "eden: no remote has $EDEN_COMMIT" >&2; exit 1; fi
   git -C "$TP/eden" checkout -q FETCH_HEAD
   for patch in "$ROOT"/tools/patches/eden-*.patch; do git -C "$TP/eden" apply "$patch"; done
 fi
