@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "nnsdk/watch.h"
@@ -203,13 +204,29 @@ nvn::Boolean nvnMemoryPoolMapVirtual(void* pool, int count, const MappingRequest
 // Etiquetas para herramientas de depuración de GPU: sin VK_EXT_debug_utils en el Adreno no hay quien las lea.
 void nvnMemoryPoolSetDebugLabel(void*, const char*) {}
 
-void* nvnMemoryPoolMap(const void* pool) {
+// DEPURACIÓN (MH Stories 3, the GUI's buffers): who asks for a pool's CPU pointer and its GPU address, and what they
+// get. The game maps one buffer in a whole run (nvnBufferMap), so its CPU pointers come from here or from nowhere.
+static void log_pool_query(const char* what, const void* pool, const void* result, const void* caller) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 96) {
+        const nvn::MemoryPool* p = nvn::g_memory_pools.get(pool);
+        NVN_LOG("%s %p (%zu KB, flags 0x%x) -> %p desde %p\n", what, pool, p ? p->size >> 10 : 0, p ? p->flags : 0, result, caller);
+    }
+}
+static void* pool_storage(const void* pool) {
     nvn::MemoryPool* p = nvn::g_memory_pools.get(pool);
     return p ? p->storage : nullptr;
 }
+void* nvnMemoryPoolMap(const void* pool) {
+    void* r = pool_storage(pool);
+    log_pool_query("nvnMemoryPoolMap", pool, r, __builtin_return_address(0));
+    return r;
+}
 uint64_t nvnMemoryPoolGetBufferAddress(const void* pool) {
     if (nvn::MemoryPool* p = nvn::g_memory_pools.get(pool)) p->buffers = true;  // direcciones de GPU sobre su memoria
-    return reinterpret_cast<uint64_t>(nvnMemoryPoolMap(pool));
+    void* r = pool_storage(pool);
+    log_pool_query("nvnMemoryPoolGetBufferAddress", pool, r, __builtin_return_address(0));
+    return reinterpret_cast<uint64_t>(r);
 }
 size_t nvnMemoryPoolGetSize(const void* pool) {
     nvn::MemoryPool* p = nvn::g_memory_pools.get(pool);

@@ -1329,29 +1329,34 @@ NVN_PROC(nvnCommandBufferDrawTexture);
 // draws' address, +-64 KB) or its vertex buffer (0x680d500000 + 1 MB): the GUI renderer's own records of those buffers,
 // with the words around them, to see what CPU pointer the game keeps next to the GPU address it draws from.
 static void scan_for_gui_pointers(uint64_t gpu_address) {
-    const uint64_t ilo = (gpu_address & ~0xffffull) - 0x10000, ihi = ilo + 0x30000;
-    const uint64_t vlo = 0x680d500000ull, vhi = vlo + (1u << 20);
+    const uint64_t ilo = 0x680f000000ull, ihi = ilo + (4u << 20);  // the GUI index pool, whole
+    const uint64_t vlo = 0x680d400000ull, vhi = vlo + (4u << 20);  // the vertex pool, whole
     FILE* maps = fopen("/proc/self/maps", "r");
     if (!maps) return;
     std::vector<uint64_t> chunk((1u << 20) / 8);
     char line[512];
     int hits = 0;
-    while (fgets(line, sizeof line, maps) && hits < 48) {
+    while (fgets(line, sizeof line, maps) && hits < 64) {
         unsigned long long lo = 0, hi = 0;
         char perms[8] = {};
         if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3 || perms[0] != 'r' || perms[1] != 'w') continue;
         if (hi - lo > (8ull << 30) || strstr(line, "/dev/") || strstr(line, ".so")) continue;
-        for (uint64_t at = lo; at < hi && hits < 48; at += 1u << 20) {
+        for (uint64_t at = lo; at < hi && hits < 64; at += 1u << 20) {
             const size_t want = static_cast<size_t>(std::min<uint64_t>(hi - at, 1u << 20));
             iovec local{chunk.data(), want}, remote{reinterpret_cast<void*>(at), want};
             const ssize_t got = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
             if (got <= 0) continue;
             const size_t words = static_cast<size_t>(got) / 8;
-            for (size_t k = 0; k < words && hits < 48; k++) {
+            for (size_t k = 0; k < words && hits < 64; k++) {
                 const uint64_t v = chunk[k];
                 if (!((v >= ilo && v < ihi) || (v >= vlo && v < vhi))) continue;
                 const uint64_t where = at + k * 8;
                 if (where >= 0x680d400000ull && where < 0x6810000000ull) continue;  // inside the buffers themselves
+                // The draw records (0.26s: from 0x651885ae48 on, index address, base vertex and a ring constant buffer each):
+                // seen; past the first 4 of them, only what is not one.
+                static int records = 0;
+                if (k >= 3 && chunk[k - 1] == 0x120 && chunk[k - 3] == 0x7200000001ull) continue;
+                if (k >= 2 && chunk[k - 2] == 0x100000005ull && records++ >= 4) continue;
                 hits++;
                 std::string around;
                 for (size_t j = k >= 4 ? k - 4 : 0; j < std::min(words, k + 6); j++) {
