@@ -194,9 +194,41 @@ def main():
             off = d['iaddr'] - gi_base
             idx = np.frombuffer(st['i'][off:off + n * 2], dtype='<u2')
             vfirst, vbytes = 0, st['v']
+        if '--canon' in args:
+            # 0.26z18: the GPU layout the game's draws assume: quad q of the index stream at vertices 4q..4q+3 (the
+            # draw's base vertex is 4 * its first quad), canonical indices; each quad's 80 bytes from the staging at
+            # 80q + F, F the bytes of other allocations (the 24-byte quad...) before it: the smallest F at which the
+            # draw's quads are rectangles.
+            st = submit[0]
+            vsrc = st['v']
+            nq = n // 5
+            q0 = (d['iaddr'] - gi_base) // 10
+
+            def rect(o):
+                if o < 0 or o + 80 > len(vsrc):
+                    return False
+                p = [struct.unpack_from('<3f', vsrc, o + 20 * k) for k in range(4)]
+                if not np.isfinite(np.array(p)).all() or max(abs(c) for q in p for c in q) > 20000:
+                    return False
+                return (p[0][1] == p[1][1] and p[2][1] == p[3][1] and p[0][0] == p[2][0] and p[1][0] == p[3][0]
+                        and p[0][2] == p[1][2] == p[2][2] == p[3][2])
+            F = None
+            for cand in range(0, 2048, 4):
+                if all(rect(80 * (q0 + j) + cand) for j in range(min(nq, 6))):
+                    F = cand
+                    break
+            d['shift'] = F
+            if F is None or nq == 0:
+                continue
+            idx = np.array([v for j in range(nq) for v in (4 * j, 4 * j + 1, 4 * j + 2, 4 * j + 3, 0xffff)], dtype=np.uint16)
+            vfirst = d['base_rec']
+            vbytes = vsrc[80 * q0 + F:80 * (q0 + nq) + F]
+            base_rule = 'orig'
         if len(idx) < n:
             continue
         base = d['base_now'] if base_rule == 'now' else d['base_rec']
+        if '--canon' in args:
+            base = d['base_rec']
         valid = idx[idx != 0xffff]
         if base_rule == 'rebase' and len(valid):
             base = d['base_rec'] - int(valid.min())
@@ -213,7 +245,7 @@ def main():
         # --align: the batch's vertices may start 4..16 bytes past base * stride (a batch of another vertex size, e.g. a
         # 24-byte quad, before it in the staging): the smallest shift whose vertices all look like GUI vertices
         shift = 0
-        if '--align' in args:
+        if '--align' in args and '--canon' not in args:
             vi = [int(i) for i in idx[:n] if i != 0xffff]
             for cand in range(0, stride, 4):
                 good = True

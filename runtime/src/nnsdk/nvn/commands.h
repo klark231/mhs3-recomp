@@ -554,6 +554,13 @@ void probe_indices(const char* when, uint64_t address, int type, int count, int 
 // until then. gui_staging_off(): <data>/copia_gui_ciega or <data>/sin_copia_gui (the per-list fill is not used).
 bool gui_buffers(uint64_t* vertices, uint64_t* indices);
 bool gui_staging_off();
+// 0.26z18: the game itself copies each GUI batch from the staging into the GPU buffer, packed and aligned to its stride
+// (main+0x480384: memcpy at main+0x480530 for indices, main+0x480564 for vertices, base vertex = aligned offset / 20),
+// which is what the draws' base vertices and index offsets count in. Seen by the built-in hooks at main+0x480534 and
+// main+0x480568 (mhs3_gui_ring_*): true once the vertices go into the learned GPU buffer. Then each GUI draw carries a
+// copy of its bytes taken from that buffer when it is recorded (cmdbuf.cpp), and nothing is copied from the staging.
+// <data>/sin_anillo_gui: never; <data>/anillo_gui: always.
+bool gui_ring_mode();
 // The GUI's staging now (its allocator): vertices and indices, with their capacities. false if there is none.
 bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t** indices, size_t* index_cap);
 // How the GUI's bytes reach its draws: the whole staging per list at submission (0.26z4, the default again in 0.26z6:

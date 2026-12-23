@@ -18,6 +18,8 @@
 #include "nnsdk/nvn/nvn.h"
 
 namespace {
+// 0.26z18: where the game's own copy of the GUI (main+0x480384) last wrote vertices and indices (mhs3_gui_ring_*)
+std::atomic<uint64_t> g_ring_vdst{0}, g_ring_idst{0};
 
 // NVNqueueBuilder: 64 bytes opacos (Xenoblade lo tiene en la pila de main+0x706e70, de sp+0x10 a sp+0x50); guardamos aquí
 // lo que se pone, para los getters.
@@ -569,7 +571,7 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
                     take(0x48, 0x58, 0x50, list->gui_snap_c);
                 }
         }
-        if (nvn::gui_copy_at_submit()) {
+        if (nvn::gui_copy_at_submit() && !nvn::gui_ring_mode()) {
             gui_staging_fill(lists);  // (per-draw too: the whole staging before the first GUI draw, then each draw's own)
             if (!nvn::gui_copy_whole_list()) gui_fill_draws(lists);
         }  // otherwise each draw carries its bytes from when it was recorded (cmdbuf.cpp)
@@ -606,6 +608,7 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     const uint8_t* vbase = g.vbase;
     const uint8_t* ibase = g.ibase;
     const size_t vn = g.vn, in = g.in;
+    if (g_ring_vdst.load(std::memory_order_relaxed)) return;  // 0.26z18: the game fills them itself
     if (vn) memcpy(reinterpret_cast<void*>(gv), vbase, vn);
     if (in) memcpy(reinterpret_cast<void*>(gi), ibase, in);
     static int told2 = 0;
@@ -647,6 +650,32 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
         told++;
         NVN_LOG("GUI: frame %llu guardado al vaciarse el asignador (%u bytes de vértices, %u de índices)\n",
                 static_cast<unsigned long long>(epoch), vused, iused);
+    }
+}
+
+// 0.26z18: the game's copy of each GUI batch into the GPU buffers (main+0x480384..0x4805a0, the submit of its draw
+// records): main+0x480530 memcpy(x28, [x19+0x48], x24) the indices, main+0x480564 memcpy(x25, [x19+0x40], [x19+0x30]) the
+// vertices at x25 = buffer + its offset rounded up to the stride (main+0x480488). Hooked right after each memcpy
+// (loader/probe.cpp; x19, x24, x25, x28 are callee-saved): only where it wrote is kept, and the first few are logged.
+extern "C" __attribute__((visibility("default"))) void mhs3_gui_ring_indices(const uint64_t* regs) {
+    const uint64_t* hi = regs + 17;  // x19..x28
+    const uint64_t dst = hi[28 - 19], bytes = hi[24 - 19];
+    g_ring_idst.store(dst, std::memory_order_relaxed);
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 4)
+        NVN_LOG("GUI (juego): %llu bytes de índices copiados a %#llx\n", static_cast<unsigned long long>(bytes),
+                static_cast<unsigned long long>(dst));
+}
+extern "C" __attribute__((visibility("default"))) void mhs3_gui_ring_vertices(const uint64_t* regs) {
+    const uint64_t* hi = regs + 17;
+    const uint64_t dst = hi[25 - 19], batch = hi[0];
+    g_ring_vdst.store(dst, std::memory_order_relaxed);
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 4) {
+        const uint32_t size = batch ? *reinterpret_cast<const uint32_t*>(batch + 0x30) : 0;
+        const uint64_t src = batch ? *reinterpret_cast<const uint64_t*>(batch + 0x40) : 0;
+        NVN_LOG("GUI (juego): %u bytes de vértices de %#llx copiados a %#llx\n", size, static_cast<unsigned long long>(src),
+                static_cast<unsigned long long>(dst));
     }
 }
 
@@ -829,6 +858,18 @@ void gui_compare(const std::vector<const CommandList*>& lists) {
                 idx[1], idx[2], idx[3], n.v[0], n.v[1], n.v[2], n.v[3], n.v[4], n.v[5], v[0], v[1], v[2], v[3], v[4], v[5],
                 ok ? "" : " (sin staging al enviar)");
     }
+}
+bool gui_ring_mode() {
+    static const bool never = NVN_FLAG("sin_anillo_gui"), always = NVN_FLAG("anillo_gui");
+    if (never) return false;
+    if (always) return true;
+    const uint64_t gv = g_gui_vb.load(std::memory_order_relaxed), v = g_ring_vdst.load(std::memory_order_relaxed);
+    const bool yes = gv && v >= gv && v < gv + 0x100000;
+    static std::atomic<int> told{0};
+    if (gv && v && told.exchange(1) == 0)
+        NVN_LOG("GUI: el juego copia sus vértices a %#llx (buffer de la GPU %#llx): %s\n", static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(gv), yes ? "cada draw lleva su copia de ese buffer" : "copia del staging, como antes");
+    return yes;
 }
 bool gui_staging_off() {
     static const bool off = NVN_FLAG("sin_copia_gui");

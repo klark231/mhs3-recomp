@@ -133,7 +133,13 @@ bool install(Module& mod, std::string& err) {
     // mhs3_gui_constants_copy may point x1 at the kept frame's bytes (the hook's registers are restored from what it
     // leaves in them).
     const auto gui_constants = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_constants_copy"));
-    const Builtin builtins[] = {{0x47ec28, 0xB9002B3F, gui_reset},
+    // 0.26z18: right after the game's two memcpys of each GUI batch into the GPU buffers (main+0x480534 "ldr w8, [x22]",
+    // main+0x480568 "ldr w8, [x19, #0x30]"): where it writes (nvnshim::mhs3_gui_ring_indices / _vertices, queue.cpp)
+    const auto ring_i = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_ring_indices"));
+    const auto ring_v = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_ring_vertices"));
+    const Builtin builtins[] = {{0x480534, 0xB94002C8, ring_i},
+                                {0x480568, 0xB9403268, ring_v},
+                                {0x47ec28, 0xB9002B3F, gui_reset},
                                 {0x4f3690, 0x52802402, gui_constants},
                                 {0x4f4e14, 0x52802402, gui_constants},
                                 {0x4f55e0, 0x52802402, gui_constants}};
