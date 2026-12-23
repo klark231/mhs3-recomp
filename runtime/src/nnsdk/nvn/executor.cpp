@@ -11324,14 +11324,42 @@ void Executor::wait_event(const cmd::Event& e) {
     // Nothing has ever been set up to signal it (no SignalEvent recorded, no nvnEventSignal): waiting would only run out
     // the limit, 100 ms in every submit that has it (MH Stories 3: two such waits a frame held it under 5 fps on a
     // black screen). Its signal may come from something not emulated yet; logged once per event. <data>/esperar_eventos_mudos: wait anyway.
+    // ...unless the game's CPU writes the event's memory itself. MH Stories 3 does: the queue waits for a frame number
+    // (>= 71, 73, 79...) in an event the CPU sets once its jobs have filled that frame's UI vertex and index rings, after
+    // the submit. Not waiting, every UI draw read the rings before they were filled (indices all 0xffff: nothing drawn,
+    // a black screen with the menus' sound). So such a wait polls the memory for up to kMuteWaitMs; if several in a row
+    // run out, nothing is writing them and they are skipped again (a later one is tried every 256 skips).
+    // <data>/sin_esperar_eventos_mudos: never wait for them (as 0.26 did).
     static const bool wait_mute = NVN_FLAG("esperar_eventos_mudos");
+    static const bool never_mute = NVN_FLAG("sin_esperar_eventos_mudos");
     if (!wait_mute && !nvn::event_has_signaler(e.value)) {
+        constexpr int kMuteWaitMs = 40, kMuteGiveUp = 4;
+        static std::atomic<int> timeouts{0}, skipped{0};
+        bool waited = false;
+        if (!never_mute && (timeouts.load() < kMuteGiveUp || (skipped.fetch_add(1) & 255) == 255)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto deadline = t0 + std::chrono::milliseconds(kMuteWaitMs);
+            while (!ready() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            waited = true;
+            if (ready()) {
+                timeouts = 0;
+                static std::atomic<int> told_ok{0};
+                if (nvn::first_times(told_ok, 8))
+                    NVN_LOG("WaitEvent: el evento en %p (sin señal de NVN) lo escribió la CPU del juego tras %.2f ms\n",
+                            static_cast<const void*>(e.value),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                return;
+            }
+            timeouts++;
+        }
         static std::mutex m;
         static std::unordered_set<const uint32_t*> told;
         std::lock_guard lock(m);
         if (told.size() < 32 && told.insert(e.value).second)
-            NVN_LOG("WaitEvent: nada señala el evento en %p (espera %s %u, vale %u): no se espera\n",
-                    static_cast<const void*>(e.value), e.mode == 1 ? ">=" : "==", e.v, __atomic_load_n(e.value, __ATOMIC_ACQUIRE));
+            NVN_LOG("WaitEvent: nada señala el evento en %p (espera %s %u, vale %u): %s\n",
+                    static_cast<const void*>(e.value), e.mode == 1 ? ">=" : "==", e.v, __atomic_load_n(e.value, __ATOMIC_ACQUIRE),
+                    waited ? "esperado sin éxito" : "no se espera");
         return;
     }
     // Lo señala un SignalEvent de la GPU que aún no se ha reproducido: la reproducción es un solo hilo (este) y va en el
