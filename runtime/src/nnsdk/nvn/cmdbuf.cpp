@@ -1366,6 +1366,16 @@ static void scan_for_gui_pointers(uint64_t gpu_address) {
                 }
                 NVN_LOG("punteros de la GUI: %#llx guarda %#llx:%s\n", static_cast<unsigned long long>(where),
                         static_cast<unsigned long long>(v), around.c_str());
+                // 0.26t: the records are in per-frame memory (0x6519...): a write trap on the pages of the first three draw
+                // records (an index address): the next write there shows the code that builds the GUI's draws, which
+                // should also be the code that writes (or skips) their geometry.
+                static int trapped = 0;
+                static uint64_t last_page = 0;
+                if (v >= ilo && v < ihi && trapped < 3 && (where & ~0xfffull) != last_page) {
+                    trapped++, last_page = where & ~0xfffull;
+                    NVN_LOG("punteros de la GUI: trampa en la página de %#llx\n", static_cast<unsigned long long>(where));
+                    nnsdk::watch::debug_trap(where, 8);
+                }
             }
         }
     }

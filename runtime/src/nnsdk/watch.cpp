@@ -9,6 +9,8 @@
 
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <time.h>
@@ -106,10 +108,21 @@ bool on_trap(uintptr_t a, void* ctx) {
         if (!g_trap_page[i].compare_exchange_strong(expected, 0)) continue;
         mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ | PROT_WRITE);
         const auto* uc = static_cast<const ucontext_t*>(ctx);
-        char line[160];
-        const int len = snprintf(line, sizeof line, "[trampa] escritura en %#lx desde pc %#llx lr %#llx\n",
+        char line[400];
+        const auto& r = uc->uc_mcontext.regs;
+        // With x0..x3, x19..x22 and the frame's caller (fp[1]): the writer's arguments and the function above it.
+        unsigned long long caller = 0;  // fp[1], read without faulting
+        {
+            iovec l{&caller, 8}, rm{reinterpret_cast<void*>(r[29] + 8), 8};
+            if (syscall(SYS_process_vm_readv, getpid(), &l, 1, &rm, 1, 0) != 8) caller = 0;
+        }
+        const int len = snprintf(line, sizeof line,
+                                 "[trampa] escritura en %#lx desde pc %#llx lr %#llx | x0 %llx x1 %llx x2 %llx x3 %llx x19 %llx x20 %llx x21 %llx x22 %llx | fp+8 %llx\n",
                                  static_cast<unsigned long>(a), static_cast<unsigned long long>(uc->uc_mcontext.pc),
-                                 static_cast<unsigned long long>(uc->uc_mcontext.regs[30]));
+                                 static_cast<unsigned long long>(r[30]), (unsigned long long)r[0], (unsigned long long)r[1],
+                                 (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[19],
+                                 (unsigned long long)r[20], (unsigned long long)r[21], (unsigned long long)r[22],
+                                 caller);
         if (len > 0) write(1, line, static_cast<size_t>(len));
         return true;
     }
