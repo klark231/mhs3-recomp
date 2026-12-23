@@ -437,7 +437,35 @@
                  (u64{insn.Bits(24, 8)} << 8) | (u64{insn.Bits(32, 8)} << 20) |
                  (u64{offset >> 2} << 30) | (u64{operation} << 52));
              break;
-@@ -1612,8 +1819,8 @@
+@@ -1605,6 +1812,27 @@
+                  (u64{1} << 54));
+             break;
+         }
++        case 0x59f: { // SURED [Ra], Rb: an image reduction (no result) through a bound handle (40..59), laid out as SUATOM:
++                      // dimension 61..63, size 73..75, operation 87..90 (Ounce2NX's ASured). As Maxwell's SUATOM with Rd = RZ,
++                      // the handle bound, or read from its word when another constant buffer holds the shader's textures.
++            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
++            const u32 coordinate = insn.Bits(24, 8), operand = insn.Bits(32, 8);
++            const u32 dimension = insn.Bits(61, 3), size = insn.Bits(73, 3), operation = insn.Bits(87, 4);
++            if ((insn.words[2] & ~(0xfU << 23) & ~(0x7U << 9)) != 0x0010e000 || insn.Bits(59, 2) || dimension > 5 ||
++                size > 1 || operation > 7 || binding >= 18 || offset > 0x1fff || operand >= reserved_register ||
++                coordinate + (dimension <= 1 ? 1U : dimension <= 3 ? 2U : 3U) > reserved_register)
++                return fail(index, "native surface reduction mode");
++            const bool bindless = result.required_texture_buffer != ~0U && result.required_texture_buffer != binding;
++            if (bindless) {
++                emit(0x4c98000000000000ULL | predicate | 250 | (u64{15} << 39) | (u64{offset} << 20) | (u64{binding} << 34));
++            } else {
++                result.required_texture_buffer = binding;
++            }
++            emit(0xea00000000000000ULL | predicate | 255 | (u64{coordinate} << 8) | (u64{operand} << 20) |
++                 (u64{operation} << 29) | (u64{dimension} << 33) | (u64{size} << 51) |
++                 (bindless ? (u64{250} << 39) | (u64{1} << 54) : (u64{offset} << 36)));
++            break;
++        }
+         case 0xb9b: { // SUST.P.2D/array/3D.IGN, all four channels or R alone.
+             const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
+             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+@@ -1612,8 +1840,8 @@
              const bool strong = (insn.words[2] & ~0xf00U) == 0x0010a000;
              const u32 store_mask = (insn.words[2] >> 8) & 15;
              if ((!strong && (insn.words[2] & ~0xf00U) != 0x00100000) || (store_mask != 15 && store_mask != 1) ||
@@ -448,7 +476,7 @@
                  return fail(index, "native formatted surface store mode");
              const bool bindless = result.required_texture_buffer != ~0U && result.required_texture_buffer != binding;
              if (bindless) {
-@@ -1659,6 +1866,20 @@
+@@ -1659,6 +1887,20 @@
              const u32 shift = opcode == 0xa19 ? materialize(2, 0, 251, false, false) :
                                opcode == 0xc19 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
              const bool right = insn.Bits(76, 1) != 0, high_result = insn.Bits(80, 1) != 0;
@@ -469,7 +497,7 @@
              if ((opcode != 0xa19 && insn.words[1] > 255) || shift == ~0U ||
                  (opcode == 0xa19 && insn.Bits(62, 2)) || insn.Bits(73, 2) != 3 ||
                  (insn.words[2] & ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) != 0x00000600U ||
-@@ -1886,9 +2107,16 @@
+@@ -1886,9 +2128,16 @@
                  // negate in bit 67): when it is false the load returns zero. The default (0) is PT.
                  load_predicate = descriptor_address ? 0U : insn.Bits(64, 4);
                  if ((!descriptor_address && (insn.words[2] & ~(0xe00U | 0x04000000U | 0x2000U | 0xfU)) != 0x081e8100) ||
@@ -487,7 +515,61 @@
                  if (descriptor_address) {
                      if ((address & 1) || address + 2 > reserved_register)
                          return fail(index, "native descriptor load address pair");
-@@ -2263,11 +2491,11 @@
+@@ -1994,8 +2243,10 @@
+             const bool short_word = (control & ~0x100U) == 0x0021e800;
+             // Register source with |x| or -x (bits 62 and 63, MH Stories 3): applied by an FADD into R252 first.
+             const bool source_modifiers = opcode == 0x305 && !half && !(insn.words[1] & 0x3fffff00U) && (insn.words[1] >> 30);
++            // A half source: bits 60..61 pick the half (1 or 3 the high one; Ounce2NX's AF2i). MH Stories 3's 8ca7fe38b0971f02.
++            const bool half_high = half && (insn.Bits(60, 2) == 1 || insn.Bits(60, 2) == 3);
+             if ((!half && !small && !word && !byte && !short_word) ||
+-                (opcode != 0xb05 && !source_modifiers && (insn.words[1] & 0xffffff00U))) {
++                (opcode != 0xb05 && !source_modifiers && (insn.words[1] & (half ? 0xcfffff00U : 0xffffff00U)))) {
+                 return fail(index, "native float-to-integer conversion mode");
+             }
+             const bool is_signed = insn.Bits(72, 1);
+@@ -2009,7 +2260,7 @@
+                 source = 252;
+             }
+             if (half) {
+-                extract_half({source, 2, false, false}, 0, 252);
++                extract_half({source, 0, false, false}, half_high ? 1U : 0U, 252);
+                 source = 252;
+             }
+             if (!is_signed) {
+@@ -2187,6 +2438,32 @@
+             } else {
+                 for (u32 i = 0; i < rg_masks.size(); ++i) if (rg_masks[i] == mask) swizzle = i;
+             }
++            // TLD.LZ with an AOFFI offset (76), .SCR, 1D or 2D, one or two results (MH Stories 3's 66758679038c69d4): as
++            // TLD.B with the handle read from its constant buffer word, like the bindless form below. Sources: Ra = the
++            // coordinates, Rb = the offset; Maxwell TLD.B: Ra block the coordinates, Rb block the
++            // handle then the packed offsets.
++            if (insn.Bits(60, 1) && insn.Bits(76, 1) && !insn.Bits(77, 4) && (dimension == 0 || dimension == 1) &&
++                insn.Bits(81, 3) == 7 && insn.Bits(87, 3) == 1 && !insn.Bits(59, 1) && !split &&
++                (mask == 1 || mask == 3 || mask == 15) && insn.Bits(40, 14) <= 0x1fff && insn.Bits(54, 5) < 18 &&
++                dest != 255 && reserved_register <= 248 && source_a < reserved_register &&
++                (dimension == 0 || source_a + 1 < reserved_register) && source_b < reserved_register &&
++                static_cast<u32>(dest) + static_cast<u32>(std::popcount(mask)) <= reserved_register) {
++                const auto copy = [&](u32 target, u32 source) {
++                    emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
++                };
++                const u32 coords = dimension == 0 ? 1U : 2U;
++                copy(248, source_a);
++                if (coords == 2) copy(249, source_a + 1);
++                const u32 meta = 248 + coords;
++                emit(0x4c98000000000000ULL | predicate | meta | (u64{15} << 39) |
++                     (u64{insn.Bits(40, 14)} << 20) | (u64{insn.Bits(54, 5)} << 34));  // the handle word
++                copy(meta + 1, source_b);  // .SCR: 2 sources are Ra, Rb; 3 are Ra, Ra + 1, Rb: the offset is Rb either way
++                emit(0xdd00000000000000ULL | predicate | 248 | (u64{248} << 8) | (u64{meta} << 20) |
++                     (u64{dimension == 0 ? 0U : 2U} << 28) | (u64{mask} << 31) | (u64{1} << 35) |
++                     (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
++                for (u32 k = 0; k < static_cast<u32>(std::popcount(mask)); ++k) copy(static_cast<u32>(dest) + k, 248 + k);
++                break;
++            }
+             if (!insn.Bits(60, 1) || (dimension != 0 && dimension != 1 && !array && !volume) ||
+                 swizzle == ~0U || insn.Bits(76, 5) ||
+                 insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||
+@@ -2263,11 +2540,11 @@
              emit(0xef98000000000000ULL | predicate);
              break;
          case 0x91a: { // Native scoreboard waits; synchronous copies have no outstanding groups.
@@ -502,7 +584,54 @@
              if (scoreboard == 0x8000) emit(0xef98000000000000ULL | predicate);
              break;
          }
-@@ -2802,8 +3030,16 @@
+@@ -2288,7 +2565,10 @@
+             const u32 mask = insn.Bits(72, 4), count = std::popcount(mask);
+             const u32 second_dest = insn.Bits(64, 8);
+             const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
+-            if (dimension < 0 || !mask || insn.Bits(79, 1) || insn.Bits(81, 3) != 7)
++            // .F16 (79): two results a register, packed as halves (Ounce2NX's ATexResults: the first two to Rd, the others to the
++            // second destination or Rd + 1). MH Stories 3's f2677387716ed64b and 8ca7fe38b0971f02 gather so (TLD4.F16).
++            const bool half = insn.Bits(79, 1) != 0;
++            if (dimension < 0 || !mask || insn.Bits(81, 3) != 7 || (half && reserved_register > 246))
+                 return fail(index, "native texture form (dimension, F16 results or residency)");
+             u32 lod = 0, offset = 0, extra = 0, component = 0;
+             bool compare = false, multisample = false;
+@@ -2357,7 +2637,17 @@
+             } else {
+                 emit(0xdec0000000000000ULL | common | (u64{offset} << 36) | (u64{component} << 38) | (u64{compare} << 50));
+             }
+-            if (dest != 255)
++            if (dest != 255 && half) {
++                const auto pack = [&](u32 target, u32 low, u32 high) {  // F2F.F16.F32 each half, then ISCADD high << 16 + low
++                    if (target == 255) return;
++                    emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) | (u64{low} << 20));
++                    emit(0x5ca8000000000000ULL | predicate | 247 | (u64{1} << 8) | (u64{2} << 10) | (u64{high} << 20));
++                    emit(0x5c18000000000000ULL | predicate | target | (u64{247} << 8) | (u64{246} << 20) | (u64{16} << 39));  // (high << 16) + low
++                };
++                pack(static_cast<u32>(dest), scratch, count > 1 ? scratch + 1 : 255U);
++                if (count > 2)
++                    pack(second_dest != 255 ? second_dest : static_cast<u32>(dest) + 1, scratch + 2, count > 3 ? scratch + 3 : 255U);
++            } else if (dest != 255)
+                 for (u32 k = 0; k < count; ++k)
+                     copy(second_dest != 255 && k >= 2 ? second_dest + k - 2 : static_cast<u32>(dest) + k, scratch + k);
+             break;
+@@ -2656,12 +2946,13 @@
+                 const u32 components = static_cast<u32>(std::popcount(mask));
+                 if (insn.Bits(79, 1)) {
+                     // FP16 results: (c0, c1) packed into the first destination, (c2, c3) into
+-                    // the second (F2F writes the half in the low 16 bits; ISCADD merges).
++                    // the second (F2F writes the half in the low 16 bits; ISCADD merges: Ra is the one shifted, so the high half goes there;
++                    // it was the low one, which swapped every pair).
+                     const auto pack = [&](u32 target, u32 low, u32 high) {
+                         if (target == 255) return;
+                         emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) | (u64{low} << 20));
+                         emit(0x5ca8000000000000ULL | predicate | 247 | (u64{1} << 8) | (u64{2} << 10) | (u64{high} << 20));
+-                        emit(0x5c18000000000000ULL | predicate | target | (u64{246} << 8) | (u64{247} << 20) | (u64{16} << 39));
++                        emit(0x5c18000000000000ULL | predicate | target | (u64{247} << 8) | (u64{246} << 20) | (u64{16} << 39));  // (high << 16) + low
+                     };
+                     pack(static_cast<u32>(dest), 250, components > 1 ? 251U : 255U);
+                     if (components > 2) {
+@@ -2802,8 +3093,16 @@
              }
              if (insn.words[1] != 0x5410 && insn.words[1] != 0x5432 &&
                  insn.words[1] != 0x7610 && insn.words[1] != 0x7632) {
@@ -521,12 +650,24 @@
                  const u32 a = insn.Bits(24, 8), b = insn.Bits(64, 8);
                  for (u32 byte = 0; byte < 4; ++byte) {
                      const u32 selector = (insn.words[1] >> (byte * 4)) & 7;
-@@ -2835,11 +3071,13 @@
+@@ -2835,11 +3134,25 @@
              }
              break;
          }
 -        case 0x307: { // FRND.F32, round to an integral floating-point value
 +        case 0x307: case 0xb07: { // FRND.F32, round to an integral floating-point value (register or constant source)
++            if (opcode == 0x307 && insn.Bits(75, 2) == 1 && insn.Bits(84, 2) == 1 && !insn.Bits(81, 3) && !insn.Bits(86, 6) &&
++                !(insn.words[1] & ~0xf00000ffU)) {  // 62 |x|, 63 -x, applied at the rounding
++                // FRND.F16 (Ounce2NX's AFrnd): the half 60..61 selects (1 or 3 the high one), rounded in 32 bits (exact for
++                // a half's range) and written back as a half in the low 16 bits. MH Stories 3's f2677387716ed64b.
++                const u32 sel = insn.Bits(60, 2);
++                extract_half({insn.Bits(32, 8), 0, false, false}, sel == 1 || sel == 3 ? 1U : 0U, 252);
++                emit(0x5ca8000000000000ULL | predicate | 251 | (u64{2} << 8) | (u64{2} << 10) | (u64{252} << 20) |
++                     (u64{8 + insn.Bits(78, 2)} << 39) | (u64{insn.Bits(80, 1)} << 44) | (u64{insn.Bits(63, 1)} << 45) |
++                     (u64{insn.Bits(62, 1)} << 49));
++                emit(base(0x5ca8000000000000ULL) | (u64{1} << 8) | (u64{2} << 10) | (u64{251} << 20));
++                break;
++            }
              if (insn.Bits(75, 2) != 2 || insn.Bits(84, 2) != 2 || insn.Bits(81, 3) ||
                  insn.Bits(86, 6)) return fail(index, "native floating round format");
 +            const u32 round_source = opcode == 0xb07 ? materialize(2, 255, 251, false, false) : insn.Bits(32, 8);
@@ -537,7 +678,7 @@
                   (u64{insn.Bits(80, 1)} << 44) | (u64{insn.Bits(63, 1)} << 45) |
                   (u64{insn.Bits(62, 1)} << 49));
              break;
-@@ -2872,15 +3110,20 @@
+@@ -2872,15 +3185,20 @@
              break;
          }
          case 0x387: case 0x983: { // Scalar local spills with register-relative byte offsets.
@@ -563,7 +704,25 @@
              break;
          }
          case 0x883: { // UP2UR with UP0 selected and a zero merge source.
-@@ -3339,7 +3582,8 @@
+@@ -3052,6 +3370,17 @@
+             const u32 size = insn.Bits(84, 2), selector = insn.Bits(60, 2);
+             const u32 byte_selector = size == 1 ? selector * 2 : selector;
+             const u32 i2f_source = opcode == 0xd06 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
++            // F16 destination (75..76 = 1, Ounce2NX's AI2f; MH Stories 3's f2677387716ed64b and 8ca7fe38b0971f02): the F32
++            // conversion into R251, then F2F.F16.F32 to the low half.
++            const bool to_half = (insn.words[2] & ~(0x0030c400U | (opcode == 0xd06 ? 0x08000000U : 0U))) == 0x800;
++            if (to_half && !(insn.words[1] & ~0x300000ffU) && i2f_source != ~0U && size != 3 &&
++                !(size == 1 && selector > 1) && !(size == 2 && selector != 0)) {
++                emit(0x5cb8000000000000ULL | predicate | 251 | (u64{2} << 8) | (u64{size} << 10) |
++                     (u64{insn.Bits(74, 1)} << 13) | (u64{insn.Bits(78, 2)} << 39) |
++                     (u64{byte_selector} << 41) | (u64{i2f_source} << 20));
++                emit(base(0x5ca8000000000000ULL) | (u64{1} << 8) | (u64{2} << 10) | (u64{251} << 20));
++                break;
++            }
+             if ((insn.words[2] & ~(0x0030c400U | (opcode == 0xd06 ? 0x08000000U : 0U))) != 0x1000 ||
+                 (insn.words[1] & ~0x300000ffU) || i2f_source == ~0U ||
+                 size == 3 || (size == 1 && selector > 1) || (size == 2 && selector != 0) ||
+@@ -3339,7 +3668,8 @@
              break;
          }
          case 0x211: case 0x811: case 0xc11: { // LEA with a register, immediate, or uniform base.
@@ -573,7 +732,7 @@
                  return fail(index, "native uniform effective address mode");
              if (opcode == 0x211 && !(insn.words[1] & ~0xffU) && (insn.words[2] & ~(0x0780f800U | 0xffU)) == 0x000f0400U && !insn.Bits(62, 2)) {
                  const u32 base_high = insn.Bits(32, 8);
-@@ -3366,13 +3610,15 @@
+@@ -3366,13 +3696,15 @@
              }
              if (insn.Bits(80, 1)) {
                  if (insn.Bits(72, 1) || insn.Bits(74, 1) || insn.Bits(81, 3) != 7 ||
@@ -591,7 +750,7 @@
                  break;
              }
              if (opcode == 0x211 && (insn.words[2] & ~0x000ef800U) == 0x078000ffU &&
-@@ -3392,7 +3638,7 @@
+@@ -3392,7 +3724,7 @@
              if (opcode == 0x811) { mov_imm(251, insn.words[1]); b = 251; }
              emit(base(0x5c18000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
                   (u64{b} << 20) | (u64{insn.Bits(75, 5)} << 39) |
@@ -600,7 +759,7 @@
              break;
          }
          case 0x210: case 0x810: case 0xa10: case 0xc10: { // IADD3, including a uniform second source.
-@@ -3813,6 +4059,10 @@
+@@ -3813,6 +4145,10 @@
              break;
          }
          case 0x942: { // Cancel every inner scope before an exit that reaches the outer sync.
@@ -611,7 +770,7 @@
              if (std::ranges::find(validated_barrier_cancellations, index) != validated_barrier_cancellations.end()) break;
              // A BREAK (optionally conditional) out of the innermost PBK scope only drops that scope's
              // token; the threads then branch past its BSYNC, and an enclosing SYNC scope pops the
-@@ -4005,6 +4255,10 @@
+@@ -4005,6 +4341,10 @@
              break;
          }
          case 0x947: case 0x945: case 0x941: { // BRA / BSSY B0 / BSYNC B0
