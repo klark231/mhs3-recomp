@@ -193,12 +193,77 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
         }
     }
 }
+// 0.26z7: each GUI draw's indices, and the vertices they name, from the staging it was recorded with, read now (the
+// vertices are written after the draws are recorded: 0.26z5), into its own UpdateBuffer pair.
+void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
+    const uint8_t *now_v = nullptr, *now_i = nullptr;
+    size_t now_vcap = 0, now_icap = 0;
+    const bool have_now = nvn::gui_staging_now(&now_v, &now_vcap, &now_i, &now_icap);
+    size_t draws = 0, other = 0;
+    for (const nvn::CommandList* c : lists) {
+        if (c->gui_draws.empty()) continue;
+        auto* list = const_cast<nvn::CommandList*>(c);  // ours: the game's handle is the pointer to the list
+        // First the sizes (gui_bytes must not move once the commands point into it), then the bytes.
+        struct Range {
+            size_t first = 0, vbytes = 0, ibytes = 0;
+            bool ok = false;
+        };
+        std::vector<Range> ranges(list->gui_draws.size());
+        size_t total = 0;
+        for (size_t k = 0; k < list->gui_draws.size(); k++) {
+            const nvn::CommandList::GuiDraw& g = list->gui_draws[k];
+            Range& r = ranges[k];
+            const size_t ibytes = size_t(g.count) * 2;
+            if (g.cmd + 1 >= list->commands.size() || g.ioff + ibytes > g.icap) continue;
+            const auto* idx = reinterpret_cast<const uint16_t*>(g.ibase + g.ioff);
+            uint32_t lo = 0xffff, hi = 0;
+            for (int i = 0; i < g.count; i++)
+                if (idx[i] != 0xffff) lo = std::min<uint32_t>(lo, idx[i]), hi = std::max<uint32_t>(hi, idx[i]);
+            r.ibytes = ibytes;
+            if (lo <= hi) {
+                const int64_t first = int64_t{g.base_vertex} + lo, last = int64_t{g.base_vertex} + hi;
+                if (first >= 0 && (last + 1) * 20 <= int64_t{g.vcap}) r.first = size_t(first), r.vbytes = size_t(last - first + 1) * 20;
+            }
+            r.ok = true;
+            total += ((r.vbytes + 15) & ~size_t{15}) + ((r.ibytes + 15) & ~size_t{15});
+            draws++;
+            other += have_now && g.vbase != now_v;
+        }
+        list->gui_bytes.resize(total);
+        size_t at = 0;
+        for (size_t k = 0; k < list->gui_draws.size(); k++) {
+            const nvn::CommandList::GuiDraw& g = list->gui_draws[k];
+            const Range& r = ranges[k];
+            if (!r.ok) continue;
+            auto* uv = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[g.cmd]);
+            auto* ui = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[g.cmd + 1]);
+            if (!uv || !ui) continue;
+            uint8_t* vdst = list->gui_bytes.data() + at;
+            if (r.vbytes) memcpy(vdst, g.vbase + r.first * 20, r.vbytes);
+            at += (r.vbytes + 15) & ~size_t{15};
+            uint8_t* idst = list->gui_bytes.data() + at;
+            memcpy(idst, g.ibase + g.ioff, r.ibytes);
+            at += (r.ibytes + 15) & ~size_t{15};
+            uv->address = g.gv + r.first * 20, uv->size = static_cast<uint32_t>(r.vbytes), uv->data = vdst;
+            ui->address = g.gi + g.ioff, ui->size = static_cast<uint32_t>(r.ibytes), ui->data = idst;
+        }
+    }
+    static int told = 0;
+    if (draws && told < 12) {
+        told++;
+        NVN_LOG("GUI por draw: %zu draws en el envío, %zu con otro staging que el del asignador de ahora (%p)\n", draws, other,
+                static_cast<const void*>(now_v));
+    }
+}
 void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_copia_gui");
     if (off) return;
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
         nvn::gui_compare(lists);
-        if (nvn::gui_copy_at_submit()) gui_staging_fill(lists);  // otherwise each draw carries its bytes (cmdbuf.cpp)
+        if (nvn::gui_copy_at_submit()) {
+            if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
+            else gui_fill_draws(lists);
+        }  // otherwise each draw carries its bytes from when it was recorded (cmdbuf.cpp)
         return;
     }
     // Learn the GPU buffers once.
@@ -258,6 +323,10 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
     *vertex_cap = std::min<size_t>(*reinterpret_cast<const uint32_t*>(alloc + 0x20), 0x100000);
     *index_cap = std::min<size_t>(*reinterpret_cast<const uint32_t*>(alloc + 0x38), 0x40000);
     return *vertices && *indices;
+}
+bool gui_copy_whole_list() {
+    static const bool whole = NVN_FLAG("copia_gui_lista");
+    return whole;
 }
 bool gui_copy_at_submit() {
     static const bool at_record = NVN_FLAG("copia_gui_al_grabar");

@@ -366,6 +366,7 @@ struct CommandList {
         inline_chunk = inline_used = 0;
         cpu_capture = false;
         gui_update = -1;
+        gui_draws.clear();
     }
     // MH Stories 3's GUI (queue.cpp, gui_staging_fill): index of the first of two UpdateBuffer commands (vertices, then
     // indices) recorded before this list's first GUI draw, filled at submission with the GUI's staging bytes, which the
@@ -373,6 +374,19 @@ struct CommandList {
     // across recordings, so its memory is reused).
     int gui_update = -1;
     std::vector<uint8_t> gui_bytes;
+    // 0.26z7 (the default): each GUI draw, with the staging it was built in (the allocator's buffers when the draw is
+    // recorded) and two UpdateBuffer commands before it (at cmd and cmd + 1: vertices, indices) that the submission fills
+    // from that staging, read then (queue.cpp, gui_fill_draws).
+    struct GuiDraw {
+        uint32_t cmd;
+        const uint8_t* vbase;
+        const uint8_t* ibase;
+        uint32_t vcap, icap;
+        uint64_t gv, gi;  // the GPU buffers (the draw's index address is gi + ioff)
+        uint32_t ioff;
+        int count, base_vertex;
+    };
+    std::vector<GuiDraw> gui_draws;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
     // la única con flags IMAGE a secas): al enviarla, la cola se reproduce y se espera a la GPU ahí mismo, para que la
     // devolución (Executor::readback_1x1_targets) esté en la memoria del juego antes de que la lea.
@@ -525,6 +539,9 @@ bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t
 // the menus came out whole on most frames) or, with <data>/copia_gui_al_grabar, each draw's bytes when it is recorded
 // (0.26z5: most quads came out in the wrong place, its vertices not written yet when the draw is recorded).
 bool gui_copy_at_submit();
+// <data>/copia_gui_lista: 0.26z4's whole staging per list at submission (the slot's allocator then) instead of each draw's
+// bytes from the staging it was recorded with (0.26z7).
+bool gui_copy_whole_list();
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
 void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);

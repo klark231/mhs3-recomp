@@ -761,6 +761,18 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
     CommandList* list = recording(cmd);
     if (!list) return;
     nvn::gui_note_draw(list, indices - gi, count, base_vertex);
+    if (nvn::gui_copy_at_submit() && !nvn::gui_copy_whole_list()) {
+        // 0.26z7: the staging it was built in, read at submission (gui_fill_draws, queue.cpp)
+        const uint8_t *vs = nullptr, *is = nullptr;
+        size_t vcap = 0, icap = 0;
+        if (!nvn::gui_staging_now(&vs, &vcap, &is, &icap)) return;
+        CommandList::GuiDraw g{static_cast<uint32_t>(list->commands.size()), vs, is, static_cast<uint32_t>(vcap),
+                               static_cast<uint32_t>(icap), gv, gi, static_cast<uint32_t>(indices - gi), count, base_vertex};
+        list->gui_draws.push_back(g);
+        add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
+        add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+        return;
+    }
     if (nvn::gui_copy_at_submit()) {
         if (list->gui_update >= 0) return;
         list->gui_update = static_cast<int>(list->commands.size());
@@ -1099,6 +1111,10 @@ void nvnCommandBufferCallCommands(void* cmd, int count, const uint64_t* handles)
         // The GUI's UpdateBuffer pair goes along: this list, the one submitted, fills its copies (gui_staging_fill).
         if (called->gui_update >= 0 && list->gui_update < 0)
             list->gui_update = static_cast<int>(list->commands.size()) + called->gui_update;
+        for (CommandList::GuiDraw g : called->gui_draws) {
+            g.cmd += static_cast<uint32_t>(list->commands.size());
+            list->gui_draws.push_back(g);
+        }
         for (const Command& c : called->commands) {
             if (list->commands.size() == list->commands.capacity()) [[unlikely]]
                 grow(*list);
