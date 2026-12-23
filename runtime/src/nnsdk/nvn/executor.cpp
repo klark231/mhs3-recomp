@@ -2069,7 +2069,7 @@ private:
     // 20 bits de abajo, sampler arriba) tras la máscara y el sampler fijo del shader. bindless_set: el set 1 de los arrays
     // con índice dinámico (decals, sondas de reflexión), uno por contenido y envío (bindless_cache_).
     bool resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
-    bool pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw = nullptr);
+    bool pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw = nullptr, uint64_t size_hint = 0);
     // NVN2 compute (Translated::nvn2_c0): a storage buffer of the shader's c0 layout (its storage entries, or a handle in
     // its push blocks). False when the layout doesn't place it (the older c0 tables apply).
     bool nvn2_compute_storage(const ProgramStage& cs, const Resource& r, BufferRange& range);
@@ -11922,7 +11922,8 @@ int shader_target(uint32_t texture_type) {
 // bits 0..44 and size >> 4 in 45..63, which RE Engine keeps in its push blocks (banks 24..29, cmd::PushConstants) and its
 // uniform buffers; the buffer is bound from that address for that size. `raw`: the word, when the caller read it (NVN2
 // compute's c0).
-bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw) {
+// size_hint: the size the game keeps beside the pointer (NVN2 push blocks hold {address, size} pairs), 0 if none.
+bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw, uint64_t size_hint) {
     static const bool off = NVN_FLAG("sin_ssbo_puntero");
     if (off || r.kind != Resource::StorageBuffer) return false;
     uint64_t address = 0;
@@ -11933,6 +11934,11 @@ bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range,
         const uint32_t at = (r.cbuf_index - nvnshader::kNvn2PushBank) * nvnshader::kNvn2PushBlock + r.cbuf_offset;
         if (at + 8 > sizeof st_.push_graphics) return false;
         memcpy(&address, st_.push_graphics + at, 8);
+        if (at + 12 <= sizeof st_.push_graphics) {
+            uint32_t size = 0;
+            memcpy(&size, st_.push_graphics + at + 8, 4);
+            size_hint = size;
+        }
     } else {
         const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
         if (index < 0 || index >= kMaxUniforms) return false;
@@ -11982,6 +11988,10 @@ bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range,
     range.address = address;
     range.size = std::min<uint64_t>(extent, kPointerStorageMax);
     if (handle_size) range.size = std::min<uint64_t>(extent, handle_size);
+    // A pointer pushed with its size (RE Engine: {address, size} in its push blocks): bound for that size only. Bound to
+    // kPointerStorageMax, a written buffer's copy went back over the game's memory after it (MH Stories 3: a crash in a
+    // job thread 14 s in, with 0.26's push constants).
+    else if (size_hint && size_hint <= (uint64_t{1} << 28)) range.size = std::min<uint64_t>(extent, size_hint);
     static int logged = 0;
     if (nvn::first_times(logged, 12) || frame_ == trace_frame_)
         NVN_LOG("%sSSBO por puntero %s c%u[0x%x]: %#llx+%llu\n", frame_ == trace_frame_ ? "F " : "",
@@ -12007,12 +12017,16 @@ bool Executor::nvn2_compute_storage(const ProgramStage& cs, const Resource& r, B
         return true;
     }
     uint64_t word = 0;
-    if (off >= 0x10 && off + 8 <= pb) memcpy(&word, st_.push_compute + (off - 0x10), 8);
+    uint32_t size = 0;
+    const uint8_t* at = nullptr;
+    if (off >= 0x10 && off + 8 <= pb) at = st_.push_compute + (off - 0x10);
     else if (off >= pb && off + 8 <= ub && nvnshader::kNvn2PushBlock + (off - pb) + 8 <= sizeof st_.push_compute)
-        memcpy(&word, st_.push_compute + nvnshader::kNvn2PushBlock + (off - pb), 8);
+        at = st_.push_compute + nvnshader::kNvn2PushBlock + (off - pb);
     else return false;
+    memcpy(&word, at, 8);
+    if (at + 12 <= st_.push_compute + sizeof st_.push_compute) memcpy(&size, at + 8, 4);  // {address, size}
     range = {};
-    if (word) pointer_storage(static_cast<int>(Stage::Compute), r, range, &word);
+    if (word) pointer_storage(static_cast<int>(Stage::Compute), r, range, &word, size);
     return true;
 }
 
