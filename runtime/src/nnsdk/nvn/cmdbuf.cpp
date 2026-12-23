@@ -1357,21 +1357,22 @@ static void scan_for_gui_owners() {
         // +0x30; its constants into +0x48), and its draws read GPU buffers elsewhere. Something must copy staging to GPU
         // each frame; for the constants it happens. Access traps (reads too) on the first page of each staging buffer,
         // 15 times each, 30 ms apart: every reader and writer, with its caller (a copy shows memcpy's pc and its caller's lr).
-        uint64_t bases[3] = {};
-        iovec lb{bases, sizeof bases}, rb{reinterpret_cast<void*>(alloc + 0x18), 0x38};
-        uint64_t raw[7] = {};
-        lb = iovec{raw, sizeof raw};
+        // 0.26z.1: on the page of the last bytes used (written last in a frame, so a reader has a chance to come first
+        // after a re-arm), vertices and indices only, 12 rounds 25 ms apart. 0.26z's own traps caught the writers
+        // (main+0x6edac indices, main+0x6edec vertices, memcpy from main+0x207db8 into the constants) and then crashed on a
+        // race between threads, fixed in watch.cpp.
+        uint64_t raw[6] = {};  // +0x18 base, +0x20 cap/used (two ints at +0x20, +0x28 is used), ...
+        iovec lb{raw, sizeof raw}, rb{reinterpret_cast<void*>(alloc + 0x18), sizeof raw};
         if (alloc && syscall(SYS_process_vm_readv, getpid(), &lb, 1, &rb, 1, 0) == static_cast<ssize_t>(sizeof raw)) {
-            bases[0] = raw[0], bases[1] = raw[3], bases[2] = raw[6];  // +0x18, +0x30, +0x48
-            const char* names[3] = {"vértices", "índices", "constantes"};
-            for (int round = 0; round < 15; round++) {
-                for (int b = 0; b < 3; b++) {
-                    if (!bases[b]) continue;
-                    if (round == 0)
-                        NVN_LOG("trampa de acceso: staging de %s de la GUI en %#llx\n", names[b], static_cast<unsigned long long>(bases[b]));
-                    nnsdk::watch::debug_trap_access(bases[b]);
-                }
-                usleep(30000);
+            const uint64_t vbase = raw[0], ibase = raw[3];
+            const uint32_t vused = static_cast<uint32_t>(raw[2]), iused = static_cast<uint32_t>(raw[5]);
+            const uint64_t at[2] = {vbase + (vused > 32 ? vused - 32 : 0), ibase + (iused > 32 ? iused - 32 : 0)};
+            NVN_LOG("trampa de acceso: vértices %#llx (+%#x usados), índices %#llx (+%#x usados)\n",
+                    static_cast<unsigned long long>(vbase), vused, static_cast<unsigned long long>(ibase), iused);
+            for (int round = 0; round < 12; round++) {
+                for (uint64_t x : at)
+                    if (x) nnsdk::watch::debug_trap_access(x);
+                usleep(25000);
             }
         }
     }

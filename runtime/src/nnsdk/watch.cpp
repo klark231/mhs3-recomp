@@ -100,6 +100,18 @@ bool on_fault(uintptr_t a) {
 constexpr int kMaxTraps = 64;
 std::atomic<uintptr_t> g_trap_page[kMaxTraps];
 std::atomic<int> g_trap_count{0};
+// Pages a trap was ever armed on: a second thread that faulted on the same page while the first one's handler was
+// opening it finds no slot left; for those, return and let the access run again (0.26z crashed so, on the GUI's
+// constant staging, written by several threads at once).
+std::atomic<uintptr_t> g_trapped_pages[64];
+std::atomic<int> g_trapped_count{0};
+void remember_trap_page(uintptr_t page) {
+    const int n = g_trapped_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < 64; i++)
+        if (g_trapped_pages[i].load(std::memory_order_relaxed) == page) return;
+    const int i = g_trapped_count.fetch_add(1);
+    if (i < 64) g_trapped_pages[i].store(page, std::memory_order_release);
+}
 bool on_trap(uintptr_t a, void* ctx) {
     const uintptr_t page = a & ~(kPage - 1);
     const int n = g_trap_count.load(std::memory_order_acquire);
@@ -126,6 +138,20 @@ bool on_trap(uintptr_t a, void* ctx) {
         if (len > 0) write(1, line, static_cast<size_t>(len));
         return true;
     }
+    const int m = std::min(g_trapped_count.load(std::memory_order_acquire), 64);
+    for (int i = 0; i < m; i++)
+        if (g_trapped_pages[i].load(std::memory_order_relaxed) == page) {
+            // Its slot is taken: another thread is opening it, or did. Wait until it is open, then run the access again.
+            for (int spin = 0; spin < 2000; spin++) {
+                bool armed = false;
+                const int k = g_trap_count.load(std::memory_order_acquire);
+                for (int j = 0; j < k && j < kMaxTraps; j++) armed |= g_trap_page[j].load(std::memory_order_relaxed) == page;
+                if (!armed) break;
+                usleep(50);
+            }
+            mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ | PROT_WRITE);
+            return true;
+        }
     return false;
 }
 
@@ -187,6 +213,7 @@ void debug_trap(uintptr_t address, size_t size) {
     for (uintptr_t page = address & ~(kPage - 1); page < address + size; page += kPage) {
         const int i = g_trap_count.load(std::memory_order_relaxed);
         if (i >= kMaxTraps) return;
+        remember_trap_page(page);
         g_trap_page[i].store(page, std::memory_order_relaxed);
         g_trap_count.store(i + 1, std::memory_order_release);
         mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ);
@@ -200,6 +227,7 @@ void debug_trap_access(uintptr_t address) {
     const uintptr_t page = address & ~(kPage - 1);
     const int i = g_trap_count.load(std::memory_order_relaxed);
     if (i >= kMaxTraps) return;
+    remember_trap_page(page);
     g_trap_page[i].store(page, std::memory_order_relaxed);
     g_trap_count.store(i + 1, std::memory_order_release);
     mprotect(reinterpret_cast<void*>(page), kPage, PROT_NONE);
