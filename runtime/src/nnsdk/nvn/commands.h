@@ -365,7 +365,14 @@ struct CommandList {
         if (inline_chunks.size() > 16) inline_chunks.resize(16);
         inline_chunk = inline_used = 0;
         cpu_capture = false;
+        gui_update = -1;
     }
+    // MH Stories 3's GUI (queue.cpp, gui_staging_fill): index of the first of two UpdateBuffer commands (vertices, then
+    // indices) recorded before this list's first GUI draw, filled at submission with the GUI's staging bytes, which the
+    // replay then writes into the GPU buffers in their place in the order; -1: none. gui_bytes holds those bytes (kept
+    // across recordings, so its memory is reused).
+    int gui_update = -1;
+    std::vector<uint8_t> gui_bytes;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
     // la única con flags IMAGE a secas): al enviarla, la cola se reproduce y se espera a la GPU ahí mismo, para que la
     // devolución (Executor::readback_1x1_targets) esté en la memoria del juego antes de que la lea.
@@ -508,6 +515,10 @@ bool event_has_cpu_signaler(const uint32_t* value);
 // `when` (record, submit, replay) for the first draws of a run, so a report shows whether the game filled its index
 // rings before the submit, after it, or never. Counted per stage; <data>/sin_sonda_indices turns it off.
 void probe_indices(const char* when, uint64_t address, int type, int count, int base_vertex);  // nvnEventSignal desde la CPU
+// MH Stories 3's GUI (queue.cpp): the GPU vertex and index buffers its draws read, once learned from its first draws; false
+// until then. gui_staging_off(): <data>/copia_gui_ciega or <data>/sin_copia_gui (the per-list fill is not used).
+bool gui_buffers(uint64_t* vertices, uint64_t* indices);
+bool gui_staging_off();
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 // solapar_frame (queue.cpp, el sync de nvnWindowAcquireTexture): espera solo a que el ejecutor haya reproducido ese envío
 // (lo que leía de la memoria del juego ya está copiado), no a que la GPU lo termine. false si vence el plazo.

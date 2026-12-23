@@ -6608,6 +6608,7 @@ void Executor::apply(const Command& c) {
                 copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
                 drop_bindless(v.address, v.size);
             } else if constexpr (std::is_same_v<T, cmd::UpdateBuffer>) {
+                if (!v.size || !v.data) return;  // MH Stories 3's GUI pair, not filled (queue.cpp: gui_staging_fill)
                 // UpdateUniformBuffer (las constantes de cada draw en MH Rise): como ClearBuffer, se escribe la memoria
                 // del juego al reproducir, en su sitio del orden. Lo que la GPU tuviera de ese rango deja de valer, y de
                 // las copias de este envío solo las que tocan esas páginas (los draws de antes ya tienen la suya).
@@ -6624,6 +6625,12 @@ void Executor::apply(const Command& c) {
                     drop_overlays(v.address, v.size);
                 }
                 copied_.invalidate(v.address, v.size);
+                // Indices copied for this submission from that range (MH Stories 3's GUI rewrites its whole index buffer
+                // here, once per list). Not for the few bytes of per-draw constants (MH Rise: thousands per frame).
+                if (v.size >= 512)
+                    for (auto it = host_index_memo_.begin(); it != host_index_memo_.end();)
+                        it = std::get<0>(it->first) < v.address + v.size && v.address < std::get<0>(it->first) + std::get<1>(it->first)
+                                 ? host_index_memo_.erase(it) : std::next(it);
                 drop_bindless(v.address, v.size);
             } else if constexpr (std::is_same_v<T, cmd::BindImage>) {
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];

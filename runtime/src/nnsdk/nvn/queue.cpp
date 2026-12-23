@@ -136,11 +136,67 @@ void nvnQueueFinalize(void* queue) { g_queues.destroy(queue); }
 // vertices: no logos, no video, no menus). Until that path is found, the copy is made here, before each submission: the
 // GPU buffers are learned from the GUI's own draws (the first index address that reads 0xffff and the 1 MB vertex buffer
 // bound with it). <data>/sin_copia_gui: off.
+//
+// 0.26z4: that copy went into the GPU buffers at submission, but the replay runs later on its own thread, so the draws read
+// whatever frame had been copied last: the GUI jumped around (pieces of one frame drawn with another's draws). Now the copy
+// is made into the list (CommandList::gui_update, recorded before its first GUI draw by cmdbuf.cpp) and the replay writes it
+// into the GPU buffers in its place in the order, as UpdateUniformBuffer. The submission-time copy only runs until the
+// buffers are learned (and always with <data>/copia_gui_ciega, the 0.26z2 behaviour).
 namespace {
 std::atomic<uint64_t> g_gui_vb{0}, g_gui_ib{0};
+bool gui_blind() {
+    static const bool blind = NVN_FLAG("copia_gui_ciega");
+    return blind;
+}
+struct GuiStaging {
+    const uint8_t* vbase = nullptr;
+    const uint8_t* ibase = nullptr;
+    size_t vn = 0, in = 0;
+};
+bool gui_staging(GuiStaging& g) {
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return false;
+    g.vbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x18);
+    g.ibase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x30);
+    const uint32_t vused = *reinterpret_cast<const uint32_t*>(alloc + 0x28), icap = *reinterpret_cast<const uint32_t*>(alloc + 0x38);
+    const uint32_t iused = *reinterpret_cast<const uint32_t*>(alloc + 0x40), vcap = *reinterpret_cast<const uint32_t*>(alloc + 0x20);
+    if (!g.vbase || !g.ibase || vused > vcap || iused > icap) return false;
+    g.vn = std::min<size_t>(vused, 0x100000), g.in = std::min<size_t>(iused, 0x40000);
+    return true;
+}
+// The lists' UpdateBuffer pairs (CommandList::gui_update) get this moment's staging: the frame these lists draw.
+void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
+    GuiStaging g;
+    bool read = false, ok = false;
+    for (const nvn::CommandList* c : lists) {
+        if (c->gui_update < 0 || static_cast<size_t>(c->gui_update) + 1 >= c->commands.size()) continue;
+        auto* list = const_cast<nvn::CommandList*>(c);  // ours: the game's handle is the pointer to the list
+        auto* uv = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[list->gui_update]);
+        auto* ui = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[list->gui_update + 1]);
+        if (!uv || !ui) continue;
+        if (!read) read = true, ok = gui_staging(g);
+        // Nothing to write (no staging, or empty): 0 bytes, which the replay's memcpy leaves as it is.
+        const size_t vn = ok ? g.vn : 0, in = ok ? g.in : 0;
+        list->gui_bytes.resize(vn + in);
+        if (vn) memcpy(list->gui_bytes.data(), g.vbase, vn);
+        if (in) memcpy(list->gui_bytes.data() + vn, g.ibase, in);
+        uv->size = static_cast<uint32_t>(vn), uv->data = list->gui_bytes.data();
+        ui->size = static_cast<uint32_t>(in), ui->data = list->gui_bytes.data() + vn;
+        static int told = 0;
+        if (told < 4) {
+            told++;
+            NVN_LOG("copia de la GUI en la lista: %zu bytes de vértices y %zu de índices, escritos al reproducirse\n", vn, in);
+        }
+    }
+}
 void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_copia_gui");
     if (off) return;
+    if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
+        gui_staging_fill(lists);
+        return;
+    }
     // Learn the GPU buffers once.
     if (!g_gui_vb.load(std::memory_order_relaxed) || !g_gui_ib.load(std::memory_order_relaxed)) {
         uint64_t vb0 = 0, vb0_size = 0;
@@ -167,15 +223,11 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     }
     const uint64_t gv = g_gui_vb.load(std::memory_order_relaxed), gi = g_gui_ib.load(std::memory_order_relaxed);
     if (!gv || !gi) return;
-    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
-    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
-    if (!alloc) return;
-    const auto* vbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x18);
-    const auto* ibase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x30);
-    const uint32_t vused = *reinterpret_cast<const uint32_t*>(alloc + 0x28), icap = *reinterpret_cast<const uint32_t*>(alloc + 0x38);
-    const uint32_t iused = *reinterpret_cast<const uint32_t*>(alloc + 0x40), vcap = *reinterpret_cast<const uint32_t*>(alloc + 0x20);
-    if (!vbase || !ibase || vused > vcap || iused > icap) return;
-    const size_t vn = std::min<size_t>(vused, 0x100000), in = std::min<size_t>(iused, 0x40000);
+    GuiStaging g;
+    if (!gui_staging(g)) return;
+    const uint8_t* vbase = g.vbase;
+    const uint8_t* ibase = g.ibase;
+    const size_t vn = g.vn, in = g.in;
     if (vn) memcpy(reinterpret_cast<void*>(gv), vbase, vn);
     if (in) memcpy(reinterpret_cast<void*>(gi), ibase, in);
     static int told2 = 0;
@@ -186,6 +238,18 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     }
 }
 }  // namespace
+
+extern "C++" namespace nvn {
+bool gui_buffers(uint64_t* vertices, uint64_t* indices) {
+    *vertices = g_gui_vb.load(std::memory_order_relaxed);
+    *indices = g_gui_ib.load(std::memory_order_relaxed);
+    return *vertices && *indices;
+}
+bool gui_staging_off() {
+    static const bool off = NVN_FLAG("sin_copia_gui");
+    return off || gui_blind();
+}
+}  // namespace nvn
 
 void nvnQueueSubmitCommands(void* queue, int count, const uint64_t* handles) {
     if (!g_queues.get(queue)) return;

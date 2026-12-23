@@ -745,15 +745,34 @@ void nvnCommandBufferSetSamplerPool(void* cmd, const void* pool) {
 
 // --- Draws y compute ---
 
+// MH Stories 3: an indexed draw of the GUI (its u16 indices in the GUI's index buffer, queue.cpp) gets, before the list's
+// first one, two UpdateBuffer commands that the submission fills with the GUI's staging (vertices and indices), so the
+// replay writes them in their place in the order. Copied into the GPU buffers at submission (0.26z2), the bytes were
+// those of the latest frame by the time the replay, on its own thread and later, read them: the GUI jumped around.
+namespace {
+void gui_draw(void* cmd, int type, uint64_t indices) {
+    if (type != 1 || nvn::gui_staging_off()) return;
+    uint64_t gv = 0, gi = 0;
+    if (!nvn::gui_buffers(&gv, &gi) || indices < gi || indices >= gi + 0x40000) return;
+    CommandList* list = recording(cmd);
+    if (!list || list->gui_update >= 0) return;
+    list->gui_update = static_cast<int>(list->commands.size());
+    add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
+    add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
+}
+}  // namespace
+
 void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) {
     record(cmd, cmd::Draw{primitive, -1, count, first, 0, 0, 0, 1});
 }
 void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count, uint64_t indices) {
+    gui_draw(cmd, type, indices);
     nvn::probe_indices("grabado", indices, type, count, 0);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
+    gui_draw(cmd, type, indices);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
 }
@@ -769,6 +788,7 @@ void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, i
             NVN_LOG("sonda índices: DrawElementsInstanced llamado desde %p (lr), índices %#llx\n", __builtin_return_address(0),
                     static_cast<unsigned long long>(indices));
     }
+    gui_draw(cmd, type, indices);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
 }
@@ -1042,6 +1062,9 @@ void nvnCommandBufferCallCommands(void* cmd, int count, const uint64_t* handles)
             list->cpu_capture = true;
             if (NVN_FLAG("diag_miniatura")) NVN_LOG("captura llamada desde otra lista\n");
         }
+        // The GUI's UpdateBuffer pair goes along: this list, the one submitted, fills its copies (gui_staging_fill).
+        if (called->gui_update >= 0 && list->gui_update < 0)
+            list->gui_update = static_cast<int>(list->commands.size()) + called->gui_update;
         for (const Command& c : called->commands) {
             if (list->commands.size() == list->commands.capacity()) [[unlikely]]
                 grow(*list);
