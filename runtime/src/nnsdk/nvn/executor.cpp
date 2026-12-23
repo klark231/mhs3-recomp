@@ -13918,6 +13918,8 @@ static bool absurd_draw(uint32_t count, uint32_t instances) {
 }
 
 void Executor::draw(const cmd::Draw& in) {
+    if (in.index_type >= 0 && !in.indirect)  // DEPURACIÓN (sonda de índices): at replay
+        nvn::probe_indices("reproducido", in.index_address, in.index_type, in.count, in.base_vertex);
     // Realimentación: la barrera TILED vale para el draw que la sigue y para ningún otro, se dibuje o no. Se gasta aquí,
     // antes de cualquier salida: gastada más abajo, un draw saltado (render apagado, programa aún traduciéndose, sin
     // set…) se la dejaba al siguiente que llegara, que con ella entraba en feedback_trusted_ para siempre.

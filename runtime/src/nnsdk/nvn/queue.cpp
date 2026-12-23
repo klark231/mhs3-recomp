@@ -138,6 +138,11 @@ void nvnQueueSubmitCommands(void* queue, int count, const uint64_t* handles) {
             lists.push_back(reinterpret_cast<const nvn::CommandList*>(handles[k]));
             capture = capture || lists.back()->cpu_capture;
         }
+    // DEPURACIÓN (sonda de índices): the same draws' indices as the game hands them over.
+    for (const nvn::CommandList* list : lists)
+        for (const nvn::Command& c : list->commands)
+            if (const auto* d = std::get_if<nvn::cmd::Draw>(&c); d && d->index_type >= 0 && !d->indirect)
+                nvn::probe_indices("enviado", d->index_address, d->index_type, d->count, d->base_vertex);
     const auto diag_t0 = std::chrono::steady_clock::now();
     nvn::execute(lists);
     if (diag_syncs())

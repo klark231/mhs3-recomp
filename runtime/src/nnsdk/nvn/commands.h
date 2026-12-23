@@ -503,7 +503,11 @@ void signal_event_value(uint32_t* value, int mode, uint32_t v);
 // the CPU (queue.cpp). A queue wait on one never signalled would only run out its time limit.
 void note_event_signaler(const uint32_t* value, bool cpu = false);
 bool event_has_signaler(const uint32_t* value);
-bool event_has_cpu_signaler(const uint32_t* value);  // nvnEventSignal desde la CPU
+bool event_has_cpu_signaler(const uint32_t* value);
+// DEPURACIÓN (geometry probe): the first index values of an indexed draw, read from the game's memory now, logged with
+// `when` (record, submit, replay) for the first draws of a run, so a report shows whether the game filled its index
+// rings before the submit, after it, or never. Counted per stage; <data>/sin_sonda_indices turns it off.
+void probe_indices(const char* when, uint64_t address, int type, int count, int base_vertex);  // nvnEventSignal desde la CPU
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 // solapar_frame (queue.cpp, el sync de nvnWindowAcquireTexture): espera solo a que el ejecutor haya reproducido ese envío
 // (lo que leía de la memoria del juego ya está copiado), no a que la GPU lo termine. false si vence el plazo.

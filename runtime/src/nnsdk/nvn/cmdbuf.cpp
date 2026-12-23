@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
@@ -745,6 +749,7 @@ void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count,
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
+    nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
 }
 void nvnCommandBufferDrawArraysInstanced(void* cmd, int primitive, int first, int count, int base_instance,
@@ -1237,3 +1242,31 @@ NVN_PROC(nvnCommandBufferTiledDownsampleTextureView);
 NVN_PROC(nvnCommandBufferDiscardColor);
 NVN_PROC(nvnCommandBufferDiscardDepthStencil);
 NVN_PROC(nvnCommandBufferDrawTexture);
+
+// DEPURACIÓN: see commands.h.
+void nvn::probe_indices(const char* when, uint64_t address, int type, int count, int base_vertex) {
+    static const bool off = NVN_FLAG("sin_sonda_indices");
+    if (off || !address || type < 0 || type > 2) return;
+    // 24 of each stage: the same draws (the first of the run) are seen grabbed, submitted and replayed.
+    static std::mutex m;
+    static std::vector<std::pair<std::string, int>> counts;
+    {
+        std::lock_guard lock(m);
+        auto it = std::find_if(counts.begin(), counts.end(), [&](const auto& c) { return c.first == when; });
+        if (it == counts.end()) counts.push_back({when, 0}), it = counts.end() - 1;
+        if (it->second++ >= 24) return;
+    }
+    const size_t size = type == 0 ? 1 : type == 1 ? 2 : 4;
+    const int n = std::max(1, std::min(count, 8));
+    uint8_t bytes[32] = {};
+    iovec local{bytes, n * size}, remote{reinterpret_cast<void*>(address), n * size};
+    const bool ok = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n * size);
+    std::string values;
+    for (int k = 0; ok && k < n; k++) {
+        uint32_t v = 0;
+        memcpy(&v, bytes + k * size, size);
+        values += " " + std::to_string(v);
+    }
+    NVN_LOG("sonda índices (%s): %#llx tipo %d n %d base %d:%s\n", when, static_cast<unsigned long long>(address), type,
+            count, base_vertex, ok ? values.c_str() : " (no se puede leer)");
+}
