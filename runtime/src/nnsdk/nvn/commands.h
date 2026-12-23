@@ -10,6 +10,7 @@
 #include <mutex>
 #include <type_traits>
 #include <variant>
+#include <functional>
 #include <vector>
 
 #include "nnsdk/nvn/objects.h"
@@ -369,6 +370,8 @@ struct CommandList {
         gui_draws.clear();
         gui_rebased = false;
         gui_epoch = 0;
+        gui_rec.clear();
+        gui_snap_v.clear(), gui_snap_i.clear(), gui_snap_c.clear();
     }
     // MH Stories 3's GUI (queue.cpp, gui_staging_fill): index of the first of two UpdateBuffer commands (vertices, then
     // indices) recorded before this list's first GUI draw, filled at submission with the GUI's staging bytes, which the
@@ -393,6 +396,16 @@ struct CommandList {
     bool gui_rebased = false;
     // MH Stories 3: the GUI frame (resets of its allocator so far) when its first GUI draw was recorded (queue.cpp)
     uint64_t gui_epoch = 0;
+    // DEPURACIÓN (<data>/captura_gui, 0.26z16): each GUI draw as the staging held it when recorded (cmd: the draw's index
+    // in commands; its indices and the vertices they name with its own base vertex), and the whole staging at submission.
+    struct GuiRecord {
+        uint32_t cmd;
+        int base_vertex;
+        uint32_t vfirst;
+        std::vector<uint8_t> idx, vtx;
+    };
+    std::vector<GuiRecord> gui_rec;
+    std::vector<uint8_t> gui_snap_v, gui_snap_i, gui_snap_c;
     // UpdateBuffer commands before each GUI draw: vertices, indices, and up to 8 of its uniform buffers (0.26z9).
     static constexpr uint32_t kGuiSlots = 10;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
@@ -554,6 +567,12 @@ bool gui_copy_whole_list();
 uint64_t gui_epoch();
 // MH Stories 3: data in the GUI's constants staging → the kept frame's bytes into out (queue.cpp); false: not from there.
 bool gui_constants(const void* data, size_t size, void* out);
+// DEPURACIÓN (<data>/captura_gui): on or off; a GUI draw about to be recorded at list->commands.size() (queue.cpp);
+// the frames kept at the allocator's resets, newest first (fn(epoch, v, i, c)).
+bool gui_capture_on();
+void gui_capture_record(CommandList* list, int count, uint64_t indices, int base_vertex);
+void gui_kept_frames(const std::function<void(uint64_t, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                                              const std::vector<uint8_t>&)>& fn);
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
 void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);

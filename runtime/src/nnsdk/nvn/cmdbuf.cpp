@@ -806,6 +806,11 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
                 static_cast<unsigned long long>(ioff), base_vertex, idx[0], count > 1 ? idx[1] : 0, count > 2 ? idx[2] : 0,
                 count > 3 ? idx[3] : 0, static_cast<long long>(first), static_cast<long long>(last));
 }
+// DEPURACIÓN (<data>/captura_gui): the draw as the staging holds it now, kept with the list (queue.cpp)
+void gui_capture(void* cmd, int type, int count, uint64_t indices, int base_vertex) {
+    if (type != 1 || !nvn::gui_capture_on()) return;
+    if (CommandList* list = recording(cmd)) nvn::gui_capture_record(list, count, indices, base_vertex);
+}
 }  // namespace
 
 void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) {
@@ -813,12 +818,14 @@ void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) 
 }
 void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count, uint64_t indices) {
     gui_draw(cmd, type, count, indices, 0);
+    gui_capture(cmd, type, count, indices, 0);
     nvn::probe_indices("grabado", indices, type, count, 0);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
     gui_draw(cmd, type, count, indices, base_vertex);
+    gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
 }
@@ -835,6 +842,7 @@ void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, i
                     static_cast<unsigned long long>(indices));
     }
     gui_draw(cmd, type, count, indices, base_vertex);
+    gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
     record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
 }
@@ -1111,6 +1119,10 @@ void nvnCommandBufferCallCommands(void* cmd, int count, const uint64_t* handles)
         // The GUI's UpdateBuffer pair goes along: this list, the one submitted, fills its copies (gui_staging_fill).
         if (called->gui_update >= 0 && list->gui_update < 0)
             list->gui_update = static_cast<int>(list->commands.size()) + called->gui_update;
+        for (CommandList::GuiRecord r : called->gui_rec) {
+            r.cmd += static_cast<uint32_t>(list->commands.size());
+            list->gui_rec.push_back(std::move(r));
+        }
         for (CommandList::GuiDraw g : called->gui_draws) {
             g.cmd += static_cast<uint32_t>(list->commands.size());
             list->gui_draws.push_back(g);

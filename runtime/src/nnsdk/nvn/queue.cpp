@@ -505,6 +505,22 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
         nvn::gui_compare(lists);
         gui_ubo_diag(lists);
+        if (nvn::gui_capture_on()) {  // DEPURACIÓN: the whole staging at submission, in each list with GUI draws
+            const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+            const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+            for (const nvn::CommandList* c : lists)
+                if (alloc && (c->gui_update >= 0 || !c->gui_rec.empty())) {
+                    auto* list = const_cast<nvn::CommandList*>(c);
+                    auto take = [&](int base, int used, int cap, std::vector<uint8_t>& out) {
+                        const auto* p = *reinterpret_cast<const uint8_t* const*>(alloc + base);
+                        const uint32_t u = *reinterpret_cast<const uint32_t*>(alloc + used), k = *reinterpret_cast<const uint32_t*>(alloc + cap);
+                        if (p && u <= k) out.assign(p, p + std::min<uint32_t>(u, 0x100000));
+                    };
+                    take(0x18, 0x28, 0x20, list->gui_snap_v);
+                    take(0x30, 0x40, 0x38, list->gui_snap_i);
+                    take(0x48, 0x58, 0x50, list->gui_snap_c);
+                }
+        }
         if (nvn::gui_copy_at_submit()) {
             if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
             else gui_fill_draws(lists);
@@ -660,6 +676,40 @@ bool gui_constants(const void* data, size_t size, void* out) {
         NVN_LOG("GUI: constantes (+%#zx, %zu bytes) del frame %llu guardado\n", off_in, size, static_cast<unsigned long long>(epoch));
     }
     return true;
+}
+bool gui_capture_on() { return NVN_FLAG("captura_gui"); }
+void gui_capture_record(CommandList* list, int count, uint64_t indices, int base_vertex) {
+    if (!list || count <= 0 || list->gui_rec.size() >= 4096) return;
+    const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
+    const uint8_t *vs = nullptr, *is = nullptr;
+    size_t vcap = 0, icap = 0;
+    if (!gi || indices < gi || !gui_staging_now(&vs, &vcap, &is, &icap)) return;
+    const uint64_t off = indices - gi;
+    if (off + uint64_t(count) * 2 > icap) return;
+    CommandList::GuiRecord r;
+    r.cmd = static_cast<uint32_t>(list->commands.size());
+    r.base_vertex = base_vertex;
+    r.idx.assign(is + off, is + off + size_t(count) * 2);
+    const auto* idx = reinterpret_cast<const uint16_t*>(is + off);
+    uint32_t lo = 0xffff, hi = 0;
+    for (int k = 0; k < count; k++)
+        if (idx[k] != 0xffff) lo = std::min<uint32_t>(lo, idx[k]), hi = std::max<uint32_t>(hi, idx[k]);
+    // The vertices from its base (both readings of the indices: base + index, and base + index - first index)
+    if (lo <= hi && base_vertex >= 0) {
+        const uint64_t first = uint64_t(base_vertex), last = uint64_t(base_vertex) + hi;
+        r.vfirst = static_cast<uint32_t>(first);
+        if ((last + 1) * 20 <= vcap) r.vtx.assign(vs + first * 20, vs + (last + 1) * 20);
+    }
+    list->gui_rec.push_back(std::move(r));
+}
+void gui_kept_frames(const std::function<void(uint64_t, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                                              const std::vector<uint8_t>&)>& fn) {
+    std::lock_guard<std::mutex> lock(g_gui_frames_mutex);
+    const uint64_t epoch = g_gui_epoch.load(std::memory_order_acquire);
+    for (uint64_t k = 0; k < 4 && k < epoch; k++) {
+        const GuiFrame& f = g_gui_frames[(epoch - k) % 4];
+        if (f.epoch == epoch - k) fn(f.epoch, f.v, f.i, f.c);
+    }
 }
 uint64_t gui_epoch() { return g_gui_epoch.load(std::memory_order_acquire); }
 bool gui_buffers(uint64_t* vertices, uint64_t* indices) {

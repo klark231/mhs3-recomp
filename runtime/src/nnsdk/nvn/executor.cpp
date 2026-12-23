@@ -3082,6 +3082,16 @@ private:
     };
     PassScan scan_;
     int gui_ubo_dumps_ = 0;  // DEPURACIÓN: whole ubo0 of the traced frame's GUI draws (trace)
+    // DEPURACIÓN (<data>/captura_gui, 0.26z16): the traced frame's GUI draws to NieR-volcados/f<frame>_gui.bin, for
+    // tools/gui_replay.py (format there): each draw as replayed and as recorded, the staging at submission and the frames
+    // kept at the allocator's resets, and the textures the draws sample.
+    FILE* gui_cap_ = nullptr;
+    uint64_t gui_cap_frame_ = ~0ull;
+    uint32_t gui_cap_seq_ = 0;
+    size_t gui_cap_tex_bytes_ = 0;
+    std::set<const void*> gui_cap_lists_;
+    std::set<uint64_t> gui_cap_tex_;
+    void gui_capture_draw(const cmd::Draw& d);
     const PassScan& scan_pass(const cmd::SetRenderTargets& pass);
     // Pass census (census.h): every pass of one frame, at presented frame 900 and after the scene changes size
     uint64_t census_frame_ = ~0ull;
@@ -13790,6 +13800,149 @@ void Executor::log_draw(const cmd::Draw& d) {
     }
 }
 
+// DEPURACIÓN (<data>/captura_gui): one record per GUI draw of the traced frame (see gui_cap_). Records: u32 type, u32
+// bytes, then the body. Type 1, a draw: u32 seq, i32 primitive, count, base_vertex (as replayed), base_vertex as recorded
+// (-1 if unknown), u64 index_address, vb_address, u32 stride, u64 vs, ps prints, f32 viewport[4], i32 scissor[4] (and
+// scissor on), u32 rt width, height, format, u64 texture key (serial), then blocks (u32 bytes + bytes): indices as
+// replayed, vertices as replayed (u32 first vertex first), the vertex stage's ubo0, the pixel stage's ubo0, the indices
+// as recorded, the vertices as recorded (u32 first vertex first). Type 2, a staging: u32 kind (0 at submission, 1 kept at
+// a reset), u64 list or epoch, then blocks v, i, c. Type 3, a texture: u64 key, u32 width, height, format, bytes per
+// block, block w, block h, then a block with level 0 in rows. Type 4: u64 GUI vertex buffer, index buffer. File begins with "MHS3GUI1".
+void Executor::gui_capture_draw(const cmd::Draw& d) {
+    if (!nvn::gui_capture_on()) return;
+    uint64_t gv = 0, gi = 0;
+    if (!nvn::gui_buffers(&gv, &gi) || d.index_type != 1 || d.index_address < gi || d.index_address >= gi + 0x40000) return;
+    if (gui_cap_frame_ != frame_) {
+        if (gui_cap_) fclose(gui_cap_), gui_cap_ = nullptr;
+        gui_cap_frame_ = frame_, gui_cap_seq_ = 0, gui_cap_tex_bytes_ = 0;
+        gui_cap_lists_.clear(), gui_cap_tex_.clear();
+        const std::string dir = "/storage/emulated/0/NieR-volcados";
+        mkdir(dir.c_str(), 0775);
+        const std::string path = dir + "/f" + std::to_string(frame_) + "_gui.bin";
+        gui_cap_ = fopen(path.c_str(), "wb");
+        if (!gui_cap_) return;
+        fwrite("MHS3GUI1", 1, 8, gui_cap_);
+        {  // type 4: the GUI's GPU vertex and index buffers
+            const uint32_t type = 4, n = 16;
+            fwrite(&type, 4, 1, gui_cap_), fwrite(&n, 4, 1, gui_cap_), fwrite(&gv, 8, 1, gui_cap_), fwrite(&gi, 8, 1, gui_cap_);
+        }
+        NVN_LOG("captura de la GUI: %s\n", path.c_str());
+        // The frames kept at the resets (newest first)
+        nvn::gui_kept_frames([&](uint64_t epoch, const std::vector<uint8_t>& v, const std::vector<uint8_t>& i,
+                                 const std::vector<uint8_t>& c) {
+            std::string body;
+            auto put = [&](const void* p, size_t n) { body.append(static_cast<const char*>(p), n); };
+            auto block = [&](const std::vector<uint8_t>& b) { const uint32_t n = uint32_t(b.size()); put(&n, 4); put(b.data(), b.size()); };
+            const uint32_t kind = 1;
+            put(&kind, 4), put(&epoch, 8), block(v), block(i), block(c);
+            const uint32_t type = 2, n = uint32_t(body.size());
+            fwrite(&type, 4, 1, gui_cap_), fwrite(&n, 4, 1, gui_cap_), fwrite(body.data(), 1, body.size(), gui_cap_);
+        });
+    }
+    if (!gui_cap_) return;
+    std::string body;
+    auto put = [&](const void* p, size_t n) { body.append(static_cast<const char*>(p), n); };
+    auto block = [&](const void* p, size_t n) { const uint32_t k = uint32_t(n); put(&k, 4); if (n) put(p, n); };
+    auto record = [&](uint32_t type) {
+        const uint32_t n = uint32_t(body.size());
+        fwrite(&type, 4, 1, gui_cap_), fwrite(&n, 4, 1, gui_cap_), fwrite(body.data(), 1, body.size(), gui_cap_);
+        body.clear();
+    };
+    const CommandList* list = run_lists_ && cur_list_ < run_lists_->size() ? (*run_lists_)[cur_list_] : nullptr;
+    // The list's staging at submission, once
+    if (list && !gui_cap_lists_.count(list)) {
+        gui_cap_lists_.insert(list);
+        const uint32_t kind = 0;
+        const uint64_t key = reinterpret_cast<uint64_t>(list);
+        put(&kind, 4), put(&key, 8);
+        block(list->gui_snap_v.data(), list->gui_snap_v.size());
+        block(list->gui_snap_i.data(), list->gui_snap_i.size());
+        block(list->gui_snap_c.data(), list->gui_snap_c.size());
+        record(2);
+    }
+    const CommandList::GuiRecord* rec = nullptr;
+    if (list)
+        for (const CommandList::GuiRecord& r : list->gui_rec)
+            if (r.cmd == cur_index_) rec = &r;
+    // The texture the pixel shader samples (c2[0x168]: its first texture handle)
+    uint64_t tex_key = 0;
+    Texture* tex = nullptr;
+    {
+        const StageBindings& b = st_.bindings[static_cast<int>(Stage::Fragment)];
+        const uint64_t h = b.textures[0] ? b.textures[0] : b.combined_textures[0];
+        const uint32_t id = h ? handle_texture_id(h) : 0;
+        if (h && st_.texture_pool && id < st_.texture_pool->textures.size()) tex = st_.texture_pool->textures[id].texture;
+        if (tex) tex_key = tex->serial;
+    }
+    const BufferRange& vb0 = st_.vertex_buffers[0];
+    const uint32_t stride = st_.streams.empty() ? 0 : st_.streams[0].stride;
+    const int base_rec = rec ? rec->base_vertex : -1;
+    const uint64_t vs_print = st_.stages[static_cast<int>(Stage::Vertex)] ? st_.stages[static_cast<int>(Stage::Vertex)]->print : 0;
+    const uint64_t ps_print = st_.stages[static_cast<int>(Stage::Fragment)] ? st_.stages[static_cast<int>(Stage::Fragment)]->print : 0;
+    const float vp[4] = {st_.viewport.x, st_.viewport.y, st_.viewport.width, st_.viewport.height};
+    const int32_t sc[5] = {st_.scissor.offset.x, st_.scissor.offset.y, int32_t(st_.scissor.extent.width),
+                           int32_t(st_.scissor.extent.height), st_.scissor_set ? 1 : 0};
+    const Texture* rt = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+    const uint32_t rtd[3] = {rt ? uint32_t(rt->desc.width) : 0, rt ? uint32_t(rt->desc.height) : 0, rt ? uint32_t(rt->desc.format) : 0};
+    put(&gui_cap_seq_, 4);
+    put(&d.primitive, 4), put(&d.count, 4), put(&d.base_vertex, 4), put(&base_rec, 4);
+    put(&d.index_address, 8), put(&vb0.address, 8), put(&stride, 4), put(&vs_print, 8), put(&ps_print, 8);
+    put(vp, 16), put(sc, 20), put(rtd, 12), put(&tex_key, 8);
+    gui_cap_seq_++;
+    // As replayed
+    block(reinterpret_cast<const void*>(d.index_address), size_t(d.count) * 2);
+    {
+        const auto* idx = reinterpret_cast<const uint16_t*>(d.index_address);
+        uint32_t lo = 0xffff, hi = 0;
+        for (int k = 0; k < d.count; k++)
+            if (idx[k] != 0xffff) lo = std::min<uint32_t>(lo, idx[k]), hi = std::max<uint32_t>(hi, idx[k]);
+        std::string v;
+        if (lo <= hi && stride && vb0.address) {
+            const int64_t first = std::max<int64_t>(0, int64_t{d.base_vertex} + std::min<int64_t>(lo, 0));
+            const int64_t last = int64_t{d.base_vertex} + hi;
+            if (last >= first && uint64_t(last + 1) * stride <= vb0.size) {
+                const uint32_t f32 = uint32_t(first);
+                v.append(reinterpret_cast<const char*>(&f32), 4);
+                v.append(reinterpret_cast<const char*>(vb0.address + uint64_t(first) * stride), size_t(last - first + 1) * stride);
+            }
+        }
+        block(v.data(), v.size());
+    }
+    for (Stage stg : {Stage::Vertex, Stage::Fragment}) {
+        const BufferRange& u = st_.bindings[static_cast<int>(stg)].uniforms[0];
+        const size_t n = u.address ? std::min<uint64_t>(u.size, 4096) : 0;
+        block(reinterpret_cast<const void*>(u.address), n);
+    }
+    // As recorded
+    block(rec ? rec->idx.data() : nullptr, rec ? rec->idx.size() : 0);
+    {
+        std::string v;
+        if (rec && !rec->vtx.empty()) {
+            v.append(reinterpret_cast<const char*>(&rec->vfirst), 4);
+            v.append(reinterpret_cast<const char*>(rec->vtx.data()), rec->vtx.size());
+        }
+        block(v.data(), v.size());
+    }
+    record(1);
+    // The texture, once (level 0 in rows; at most 16 MB in all)
+    if (tex && tex->storage && !gui_cap_tex_.count(tex_key) && !tex->layout.levels.empty() && !tex->layout.linear) {
+        gui_cap_tex_.insert(tex_key);
+        const LevelLayout& lv = tex->layout.levels[0];
+        const uint32_t bpb = tex->layout.bytes_per_block;
+        const size_t n = size_t(lv.width_blocks) * bpb * lv.height_blocks;
+        if (n && n <= (16u << 20) && gui_cap_tex_bytes_ + n <= (16u << 20)) {
+            gui_cap_tex_bytes_ += n;
+            std::vector<uint8_t> rows(n);
+            deswizzle_level(lv, bpb, tex->storage, rows.data());
+            const uint32_t info[6] = {uint32_t(tex->desc.width), uint32_t(tex->desc.height), uint32_t(tex->desc.format), bpb,
+                                      tex->layout.block_w, tex->layout.block_h};
+            put(&tex_key, 8), put(info, 24), block(rows.data(), rows.size());
+            record(3);
+        }
+    }
+    fflush(gui_cap_);
+}
+
 void Executor::trace_draw(const cmd::Draw& d) {
     std::string rts;
     for (int k = 0; k < st_.rt.count; k++)
@@ -13896,6 +14049,7 @@ void Executor::trace_draw(const cmd::Draw& d) {
                     static_cast<unsigned long long>(u.address), t[0], t[1], t[2], t[3]);
             // The whole ubo0 (the GUI's 288 bytes of element constants: what the vertex shader multiplies by), for the
             // first 40 GUI draws of the traced frame
+            gui_capture_draw(d);
             if (u.address && u.size >= 288 && u.size <= 512 && gui_ubo_dumps_ < 40) {
                 gui_ubo_dumps_++;
                 const auto* f = reinterpret_cast<const float*>(u.address);
