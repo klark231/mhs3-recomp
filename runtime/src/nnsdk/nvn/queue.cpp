@@ -915,17 +915,29 @@ void gui_compare(const std::vector<const CommandList*>& lists) {
                 ok ? "" : " (sin staging al enviar)");
     }
 }
-bool gui_ring_mode() {
-    static const bool never = NVN_FLAG("sin_anillo_gui"), always = NVN_FLAG("anillo_gui");
+bool gui_cpu_ring(const uint8_t** vertices, size_t* vertex_size, const uint8_t** indices, size_t* index_size) {
+    static const bool never = NVN_FLAG("sin_anillo_gui");
     if (never) return false;
-    if (always) return true;
-    const uint64_t gv = g_gui_vb.load(std::memory_order_relaxed), v = g_ring_vdst.load(std::memory_order_relaxed);
-    const bool yes = gv && v >= gv && v < gv + 0x100000;
+    const uint64_t got = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0x8c507b8;
+    const auto* var = *reinterpret_cast<const uint64_t* const*>(got);
+    const auto* S = var ? reinterpret_cast<const uint8_t*>(*var) : nullptr;
+    if (!S) return false;
+    const uint64_t vn = *reinterpret_cast<const uint64_t*>(S + 0xa10), in = *reinterpret_cast<const uint64_t*>(S + 0xa18);
+    const auto* v = *reinterpret_cast<const uint8_t* const*>(S + 0xa30);
+    const auto* i = *reinterpret_cast<const uint8_t* const*>(S + 0xa38);
+    if (!v || !i || !vn || !in || vn > (64u << 20) || in > (64u << 20)) return false;
+    *vertices = v, *vertex_size = vn, *indices = i, *index_size = in;
     static std::atomic<int> told{0};
-    if (gv && v && told.exchange(1) == 0)
-        NVN_LOG("GUI: el juego copia sus vértices a %#llx (buffer de la GPU %#llx): %s\n", static_cast<unsigned long long>(v),
-                static_cast<unsigned long long>(gv), yes ? "cada draw lleva su copia de ese buffer" : "copia del staging, como antes");
-    return yes;
+    if (told.exchange(1) == 0)
+        NVN_LOG("GUI: el juego empaqueta su GUI en %p (%llu bytes de vértices) y %p (%llu de índices); cada draw lleva su copia\n",
+                static_cast<const void*>(v), static_cast<unsigned long long>(vn), static_cast<const void*>(i),
+                static_cast<unsigned long long>(in));
+    return true;
+}
+bool gui_ring_mode() {
+    const uint8_t *v = nullptr, *i = nullptr;
+    size_t vn = 0, in = 0;
+    return gui_cpu_ring(&v, &vn, &i, &in);
 }
 bool gui_staging_off() {
     static const bool off = NVN_FLAG("sin_copia_gui");

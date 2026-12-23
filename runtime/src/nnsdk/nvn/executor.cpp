@@ -16187,7 +16187,9 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
         std::shared_lock cache_lock(pipeline_cache_lock_);
         r = make_compute_pipeline(stripped ? cs.stripped_module : cs.module, l.pipeline, pipeline_cache_, p);
     }
-    if (r != VK_SUCCESS) NVN_LOG("vkCreateComputePipelines: %s\n", vk_result_name(r));
+    if (r != VK_SUCCESS)
+        NVN_LOG("vkCreateComputePipelines: %s (compute %016llx%s)\n", vk_result_name(r), static_cast<unsigned long long>(cs.print),
+                stripped ? ", variante recortada" : "");
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;

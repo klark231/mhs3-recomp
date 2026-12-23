@@ -362,7 +362,10 @@ struct CommandList {
         return p;
     }
     // Para la siguiente grabación: los trozos se reutilizan (como mucho 1 MB guardado por lista).
+    // 0.26z21: the vertex buffer last bound at stream 0 while recording (the GUI's draws without indices, cmdbuf.cpp)
+    uint64_t vb0 = 0, vb0_size = 0;
     void reset_inline() {
+        vb0 = vb0_size = 0;
         if (inline_chunks.size() > 16) inline_chunks.resize(16);
         inline_chunk = inline_used = 0;
         cpu_capture = false;
@@ -554,12 +557,14 @@ void probe_indices(const char* when, uint64_t address, int type, int count, int 
 // until then. gui_staging_off(): <data>/copia_gui_ciega or <data>/sin_copia_gui (the per-list fill is not used).
 bool gui_buffers(uint64_t* vertices, uint64_t* indices);
 bool gui_staging_off();
-// 0.26z18: the game itself copies each GUI batch from the staging into the GPU buffer, packed and aligned to its stride
-// (main+0x480384: memcpy at main+0x480530 for indices, main+0x480564 for vertices, base vertex = aligned offset / 20),
-// which is what the draws' base vertices and index offsets count in. Seen by the built-in hooks at main+0x480534 and
-// main+0x480568 (mhs3_gui_ring_*): true once the vertices go into the learned GPU buffer. Then each GUI draw carries a
-// copy of its bytes taken from that buffer when it is recorded (cmdbuf.cpp), and nothing is copied from the staging.
-// <data>/sin_anillo_gui: never; <data>/anillo_gui: always.
+// 0.26z21: the game packs each frame's GUI (main+0x480384) into two CPU buffers, *(**(main+0x8c507b8) + 0xa30) for
+// vertices and +0xa38 for indices (sizes at +0xa10, +0xa18), each batch aligned to its stride. On the Switch they are the
+// same memory as the GPU buffers the draws bind (the learned gui_buffers: vertex buffer start = +0xa30, index buffer start
+// = +0xa38); here they are not, and nothing copies them across. Verified offline on 0.26z19 captures (gui_replay.py --src
+// ring: the auto-save notice whole). gui_cpu_ring: those two buffers, false if not there or with <data>/sin_anillo_gui.
+// gui_ring_mode: true when they are used (each GUI draw carries a copy of its bytes from them, cmdbuf.cpp) instead of
+// any copy from the staging.
+bool gui_cpu_ring(const uint8_t** vertices, size_t* vertex_size, const uint8_t** indices, size_t* index_size);
 bool gui_ring_mode();
 // The GUI's staging now (its allocator): vertices and indices, with their capacities. false if there is none.
 bool gui_staging_now(const uint8_t** vertices, size_t* vertex_cap, const uint8_t** indices, size_t* index_cap);

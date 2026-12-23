@@ -178,6 +178,22 @@ def main():
     decoded = {k: decode_texture(t) for k, t in textures.items()}
     kept = [s for s in stagings if s['kind'] == 1]
     submit = [s for s in stagings if s['kind'] == 0]
+    if src.startswith('ring'):
+        # 0.26z21: the game's own packed copy of one allocator frame (type 5): each batch at its offset from the ring
+        # bases (+0xa30 vertices, +0xa38 indices of the struct), the layout the draws' base vertices and offsets count in
+        ring = bufs.get('ring', {})
+        epochs = sorted(ring)
+        e = epochs[int(src.split(':')[1])] if ':' in src else epochs[-1]
+        R = ring[e]
+        v, i = bytearray(0x100000), bytearray(0x40000)
+        for r in R:
+            a30, a38 = r['S'][4], r['S'][5]
+            buf, at = (v, r['dest'] - a30) if r['kind'] == 1 else (i, r['dest'] - a38)
+            if 0 <= at and at + len(r['bytes']) <= len(buf):
+                buf[at:at + len(r['bytes'])] = r['bytes']
+        submit = [{'v': bytes(v), 'i': bytes(i)}]
+        src = 'submit'
+        print('ring epoch', e, len(R), 'batches', file=sys.stderr)
     gi_base = bufs.get('gi') or (min(d['iaddr'] for d in draws) if draws else 0)
     W, H = 1920, 1080
     canvas = np.zeros((H, W, 4), dtype=np.float32)

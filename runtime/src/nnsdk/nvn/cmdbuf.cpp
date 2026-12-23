@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -687,12 +686,17 @@ void nvnCommandBufferBindProgram(void* cmd, const void* program, int stages) {
     record(cmd, cmd::BindProgram{p, stages});
 }
 void nvnCommandBufferBindVertexBuffers(void* cmd, int first, int count, const BufferRange* ranges) {
-    if (CommandList* list = recording(cmd))
+    if (CommandList* list = recording(cmd)) {
+        if (first == 0 && count > 0 && ranges) list->vb0 = ranges[0].address, list->vb0_size = ranges[0].size;
         add(*list, cmd::BindVertexBuffers{first, items<RangeList>(*list, ranges, count)});
+    }
 }
 void nvnCommandBufferBindVertexBuffer(void* cmd, int index, uint64_t address, size_t size) {
     const BufferRange range{address, size};
-    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexBuffers{index, items<RangeList>(*list, &range, 1)});
+    if (CommandList* list = recording(cmd)) {
+        if (index == 0) list->vb0 = address, list->vb0_size = size;
+        add(*list, cmd::BindVertexBuffers{index, items<RangeList>(*list, &range, 1)});
+    }
 }
 void nvnCommandBufferBindUniformBuffers(void* cmd, int stage, int first, int count, const BufferRange* ranges) {
     if (CommandList* list = recording(cmd))
@@ -755,75 +759,48 @@ namespace {
 // values numbered for another batch: "32 33 34 35" at base vertex 100, then "36 37 38 39" at 104), so the GUI still
 // jumped. Now each GUI draw carries the bytes it reads, taken from the staging as it is when the draw is recorded: its
 // indices, and the vertices they name (stride 20). <data>/copia_gui_envio: the 0.26z4 copy per list at submission.
-// 0.26z18: room for the GUI draws' own copies (gui_ring_draw): a ring of host memory the replay reads by address like any
-// buffer. 32 MB is some hundred frames of GUI, far more than the replay ever lags behind.
-uint8_t* gui_shadow(size_t bytes) {
-    static constexpr size_t kSize = size_t{32} << 20;
-    static uint8_t* const base = [] {
-        void* p = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
-    }();
-    static std::atomic<size_t> head{0};
-    bytes = (bytes + 63) & ~size_t{63};
-    if (!base || bytes > kSize / 8) return nullptr;
-    size_t cur = head.load(std::memory_order_relaxed), start, next;
-    do {
-        start = cur + bytes > kSize ? 0 : cur;
-        next = start + bytes;
-    } while (!head.compare_exchange_weak(cur, next, std::memory_order_relaxed));
-    return base + start;
+// 0.26z21: a GUI draw takes, when it is recorded, its indices and the vertices they name from the game's packed CPU copy
+// of this frame's GUI (nvn::gui_cpu_ring), at the same offsets it reads in the GPU buffers, and two UpdateBuffer before it
+// write them there when the replay reaches it. Nothing else writes those GPU buffers, and the game repacks its CPU copy
+// every frame from the same start, so the bytes have to be taken now: by the replay they are the next frame's.
+void gui_ring_copy(CommandList& list, uint64_t gpu, const uint8_t* from, size_t bytes) {
+    void* copy = list.inline_data(bytes);
+    memcpy(copy, from, bytes);
+    add(list, cmd::UpdateBuffer{gpu, static_cast<uint32_t>(bytes), copy});
 }
-// 0.26z18: the GUI's draws read the GPU buffers the game packs every frame (nvn::gui_ring_mode): by the time the replay
-// reaches a draw, on its own thread, the game is already packing the next frame's GUI there, so the menus jumped around.
-// Now, when the draw is recorded (its batch is already packed then), its indices and the vertices they name are copied
-// into gui_shadow, the indices renumbered from 0, and the draw reads those: a vertex buffer bound to the copy just for it
-// (the GUI's own put back right after, gui_ring_rebind) and the copied indices with base vertex 0. Nothing is written into
-// the game's memory. Returns false (draw left as it is) if the bytes don't make sense.
-bool gui_ring_draw(void* cmd, int count, uint64_t& indices, int& base_vertex, uint64_t gv, uint64_t gi) {
-    CommandList* list = recording(cmd);
-    if (!list || indices < gi || indices >= gi + 0x40000 || indices % 2) return false;
-    const auto* idx = reinterpret_cast<const uint16_t*>(indices);
+void gui_ring_draw(CommandList& list, int count, uint64_t indices, int base_vertex, uint64_t gv, uint64_t gi,
+                   const uint8_t* rv, size_t rvn, const uint8_t* ri, size_t rin) {
+    const uint64_t ioff = indices - gi, ibytes = static_cast<uint64_t>(count) * 2;
+    if (ioff + ibytes > rin) return;
+    const auto* idx = reinterpret_cast<const uint16_t*>(ri + ioff);
     uint32_t lo = 0xffff, hi = 0;
     for (int k = 0; k < count; k++)
         if (idx[k] != 0xffff) lo = std::min<uint32_t>(lo, idx[k]), hi = std::max<uint32_t>(hi, idx[k]);
-    if (lo > hi) return false;
+    gui_ring_copy(list, indices, ri + ioff, ibytes);
+    if (lo > hi) return;
     constexpr int64_t kStride = 20;
     const int64_t first = int64_t{base_vertex} + lo, last = int64_t{base_vertex} + hi;
-    if (first < 0 || (last + 1) * kStride > 0x100000) return false;
-    const size_t ibytes = (static_cast<size_t>(count) * 2 + 63) & ~size_t{63};
-    const size_t vbytes = static_cast<size_t>(last - first + 1) * kStride;
-    uint8_t* room = gui_shadow(ibytes + vbytes);
-    if (!room) return false;
-    auto* icopy = reinterpret_cast<uint16_t*>(room);
-    for (int k = 0; k < count; k++) icopy[k] = idx[k] == 0xffff ? 0xffff : static_cast<uint16_t>(idx[k] - lo);
-    memcpy(room + ibytes, reinterpret_cast<const void*>(gv + first * kStride), vbytes);
-    const BufferRange range{reinterpret_cast<uint64_t>(room + ibytes), vbytes};
-    add(*list, cmd::BindVertexBuffers{0, items<RangeList>(*list, &range, 1)});
+    if (first < 0 || (last + 1) * kStride > static_cast<int64_t>(std::min<size_t>(rvn, 0x100000))) return;
+    gui_ring_copy(list, gv + static_cast<uint64_t>(first * kStride), rv + first * kStride,
+                  static_cast<size_t>((last - first + 1) * kStride));
     static std::atomic<int> told{0};
     if (told.fetch_add(1) < 4)
-        NVN_LOG("GUI: draw de %d índices (+%#llx, base %d) con su copia: índices %u %u %u %u, vértices %lld-%lld, primero %.1f %.1f\n",
-                count, static_cast<unsigned long long>(indices - gi), base_vertex, idx[0], count > 1 ? idx[1] : 0,
-                count > 2 ? idx[2] : 0, count > 3 ? idx[3] : 0, static_cast<long long>(first), static_cast<long long>(last),
-                reinterpret_cast<const float*>(room + ibytes)[0], reinterpret_cast<const float*>(room + ibytes)[1]);
-    indices = reinterpret_cast<uint64_t>(icopy);
-    base_vertex = 0;
-    return true;
+        NVN_LOG("GUI: draw de %d índices (+%#llx, base %d) con su copia del juego: índices %u %u %u %u, vértices %lld-%lld\n",
+                count, static_cast<unsigned long long>(ioff), base_vertex, idx[0], count > 1 ? idx[1] : 0,
+                count > 2 ? idx[2] : 0, count > 3 ? idx[3] : 0, static_cast<long long>(first), static_cast<long long>(last));
 }
-uint64_t nvn_gui_vertices() {
-    uint64_t gv = 0, gi = 0;
-    nvn::gui_buffers(&gv, &gi);
-    return gv;
-}
-void gui_ring_rebind(void* cmd, uint64_t gv) {
-    const BufferRange range{gv, 0x100000};
-    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexBuffers{0, items<RangeList>(*list, &range, 1)});
-}
-// Returns true if the draw now reads its own copy (indices and base_vertex changed): then gui_ring_rebind after it.
-bool gui_draw(void* cmd, int type, int count, uint64_t& indices_io, int& base_io) {
+bool gui_draw(void* cmd, int type, int count, uint64_t indices_io, int base_io) {
     if (type != 1 || count <= 0 || nvn::gui_staging_off()) return false;
     uint64_t gv = 0, gi = 0;
     if (!nvn::gui_buffers(&gv, &gi) || indices_io < gi || indices_io >= gi + 0x40000) return false;
-    if (nvn::gui_ring_mode()) return gui_ring_draw(cmd, count, indices_io, base_io, gv, gi);
+    {
+        const uint8_t *rv = nullptr, *ri = nullptr;
+        size_t rvn = 0, rin = 0;
+        if (nvn::gui_cpu_ring(&rv, &rvn, &ri, &rin)) {
+            if (CommandList* list = recording(cmd)) gui_ring_draw(*list, count, indices_io, base_io, gv, gi, rv, rvn, ri, rin);
+            return false;
+        }
+    }
     const uint64_t indices = indices_io;
     const int base_vertex = base_io;
     CommandList* list = recording(cmd);
@@ -901,32 +878,44 @@ void gui_capture(void* cmd, int type, int count, uint64_t indices, int base_vert
 }
 }  // namespace
 
+// 0.26z21: a draw without indices from the GUI's vertex buffer (the 24-byte full-screen quad): its vertices from the
+// game's packed copy too, generously (stride up to 64 bytes; extra bytes are the same copy's).
+void gui_draw_arrays(void* cmd, int first, int count) {
+    if (count <= 0 || first < 0) return;
+    CommandList* list = recording(cmd);
+    if (!list || !list->vb0) return;
+    uint64_t gv = 0, gi = 0;
+    if (!nvn::gui_buffers(&gv, &gi) || list->vb0 < gv || list->vb0 >= gv + 0x100000) return;
+    const uint8_t *rv = nullptr, *ri = nullptr;
+    size_t rvn = 0, rin = 0;
+    if (!nvn::gui_cpu_ring(&rv, &rvn, &ri, &rin)) return;
+    const uint64_t off = list->vb0 - gv, limit = std::min<uint64_t>(rvn, 0x100000);
+    if (off >= limit) return;
+    const uint64_t bytes = std::min<uint64_t>(uint64_t(first + count) * 64, limit - off);
+    gui_ring_copy(*list, list->vb0, rv + off, bytes);
+}
 void nvnCommandBufferDrawArrays(void* cmd, int primitive, int first, int count) {
+    gui_draw_arrays(cmd, first, count);
     record(cmd, cmd::Draw{primitive, -1, count, first, 0, 0, 0, 1});
 }
 void nvnCommandBufferDrawElements(void* cmd, int primitive, int type, int count, uint64_t indices) {
     gui_capture(cmd, type, count, indices, 0);
     nvn::probe_indices("grabado", indices, type, count, 0);
-    uint64_t at = indices;
-    int base = 0;
-    const bool own = gui_draw(cmd, type, count, at, base);
-    record(cmd, cmd::Draw{primitive, type, count, 0, at, base, 0, 1});
-    if (own) gui_ring_rebind(cmd, nvn_gui_vertices());
-    else gui_draw_after(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, 0);
+    record(cmd, cmd::Draw{primitive, type, count, 0, indices, 0, 0, 1});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDrawElementsBaseVertex(void* cmd, int primitive, int type, int count, uint64_t indices,
                                             int base_vertex) {
     gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
-    uint64_t at = indices;
-    int base = base_vertex;
-    const bool own = gui_draw(cmd, type, count, at, base);
-    record(cmd, cmd::Draw{primitive, type, count, 0, at, base, 0, 1});
-    if (own) gui_ring_rebind(cmd, nvn_gui_vertices());
-    else gui_draw_after(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, base_vertex);
+    record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, 0, 1});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDrawArraysInstanced(void* cmd, int primitive, int first, int count, int base_instance,
                                          int instances) {
+    gui_draw_arrays(cmd, first, count);
     record(cmd, cmd::Draw{primitive, -1, count, first, 0, 0, base_instance, instances});
 }
 void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, int count, uint64_t indices,
@@ -939,12 +928,9 @@ void nvnCommandBufferDrawElementsInstanced(void* cmd, int primitive, int type, i
     }
     gui_capture(cmd, type, count, indices, base_vertex);
     nvn::probe_indices("grabado", indices, type, count, base_vertex);
-    uint64_t at = indices;
-    int base = base_vertex;
-    const bool own = gui_draw(cmd, type, count, at, base);
-    record(cmd, cmd::Draw{primitive, type, count, 0, at, base, base_instance, instances});
-    if (own) gui_ring_rebind(cmd, nvn_gui_vertices());
-    else gui_draw_after(cmd, type, indices);
+    gui_draw(cmd, type, count, indices, base_vertex);
+    record(cmd, cmd::Draw{primitive, type, count, 0, indices, base_vertex, base_instance, instances});
+    gui_draw_after(cmd, type, indices);
 }
 void nvnCommandBufferDispatchCompute(void* cmd, int x, int y, int z) { record(cmd, cmd::Dispatch{x, y, z}); }
 // Indirectos: los parámetros los escribe a menudo la propia GPU (un compute anterior), así que se leen
