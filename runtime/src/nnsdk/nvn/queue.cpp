@@ -657,6 +657,39 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
 }
 }  // namespace
 
+// DEPURACIÓN (0.26z23): the resolution slider of the MH Rise port writes RE Engine's ImageQualityRate. MH Stories 3's
+// type database (TDB v82 in main's data, main+0x8e4c08e) has its methods (via.render.Renderer's get_/set_ImageQualityRate,
+// method rows 230819 and 230820 of the table at +0xc1d780, 12 bytes each: owner, impl, an int32 the game fills when
+// it initializes the database: where the native code is, relative to some base). Logged twice once the game runs,
+// with the code at that offset from the bases it could be relative to, to wire the slider.
+void mhs3_tdb_probe() {
+    const auto* main = reinterpret_cast<const uint8_t*>(nnsdk::host().main_base);
+    const uint8_t* tdb = main + 0x8e4c08e;
+    if (memcmp(tdb, "TDB", 4) != 0) {
+        NVN_LOG("TDB: no está en main+0x8e4c08e\n");
+        return;
+    }
+    const uint8_t* methods = tdb + 0xc1d780;
+    for (uint32_t row : {230819u, 230820u, 230821u, 230822u}) {
+        const uint8_t* e = methods + row * 12ull;
+        uint32_t owner, impl;
+        int32_t enc;
+        memcpy(&owner, e, 4), memcpy(&impl, e + 4, 4), memcpy(&enc, e + 8, 4);
+        NVN_LOG("TDB: método %u: dueño %#x impl %#x valor %d (%#x); cabecera +0x60: %#llx\n", row, owner, impl, enc,
+                static_cast<uint32_t>(enc), static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(tdb + 0x60)));
+        const struct { const char* name; const uint8_t* base; } bases[] = {
+            {"main", main}, {"tdb", tdb}, {"fila", e}, {"valor", e + 8}, {"tabla", methods}};
+        for (const auto& b : bases) {
+            const uint8_t* at = b.base + enc;
+            if (at < main || at + 32 > main + 0x75c4de0) continue;
+            uint32_t w[8];
+            memcpy(w, at, sizeof w);
+            NVN_LOG("TDB:   desde %s: main+%#llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", b.name,
+                    static_cast<unsigned long long>(at - main), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+    }
+}
+
 // The built-in hook at main+0x47ec28 (loader/probe.cpp): regs as nier_on_probe gets them (x0..x15, x18, x19..x28):
 // x25 is the allocator about to be emptied. Its staging, up to what was used, kept as frame `epoch`.
 extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(const uint64_t* regs) {
@@ -688,6 +721,7 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(cons
         NVN_LOG("GUI: frame %llu guardado al vaciarse el asignador (%u bytes de vértices, %u de índices)\n",
                 static_cast<unsigned long long>(epoch), vused, iused);
     }
+    if (epoch == 400 || epoch == 2000) mhs3_tdb_probe();
 }
 
 // 0.26z18: the game's copy of each GUI batch into the GPU buffers (main+0x480384..0x4805a0, the submit of its draw

@@ -87,6 +87,7 @@ struct Translated {
     bool geometry_passthrough = false;  // geometry shader de paso (copia las salidas del vertex shader)
     bool layer_cull = false;       // variante de tanda de capas que recorta lo de fuera (Options::layer_chunk_cull)
     bool has_bindless_set = false; // tiene arrays de texturas en el set 1 (kBindlessSet)
+    bool global_memory_int64 = false;  // 0.26z24: translated again with 64-bit integers (Options::int64)
     int conditional_barriers = 0;  // barreras de grupo dentro de un if/bucle que se quitaron (ver keep_conditional_barriers)
     int uniform_barriers = 0;      // las que se dejaron por estar en flujo uniforme (Options::uniform_barriers; no va en la caché)
     uint32_t integer_textures = 0; // texturas declaradas U32 porque el shader las lee como enteros (no va en la caché)
@@ -176,6 +177,11 @@ struct Options {
     // skinning de la cara del cazador (793657b4) tomaba el caso que pone los pesos a cero (1/0 → NaN, la cabeza no se
     // ve). Se emite OpReturn: nunca se ejecuta y no le da al compilador nada que suponer.
     bool broken_unreachable = false;
+    // 0.26z24: the device has shaderInt64. A shader whose global memory accesses can't be tied to a storage buffer
+    // ("Storage buffer failed to track") is then translated again with 64-bit integers, so those accesses go through
+    // Eden's search of the bound storage buffers instead of reading 0 and dropping writes (MH Stories 3: loops on those
+    // zeros hung the GPU on entering the world, VK_ERROR_DEVICE_LOST).
+    bool int64 = false;
     // Memoria compartida que solo es privada de cada invocación (el compilador de NVN derrama registros ahí, en
     // tid·28 + k en el skinning de la cara) a la memoria local (Private): con esos stores a Workgroup dentro de los casos
     // de un switch, el driver de Qualcomm dejaba los pesos a cero (NaN en todo el grupo). Solo si se demuestra que las

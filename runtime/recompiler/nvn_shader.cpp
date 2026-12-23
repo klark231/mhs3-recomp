@@ -1006,6 +1006,18 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
             ShimLog::conditional_barriers = ShimLog::uniform_barriers = 0;
             program = translate_all(flow_blocks2, insts2, blocks2, cfg2);
         }
+        // 0.26z24: untracked global memory (Options::int64): once more with 64-bit integers kept
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_blocks3;
+        Shader::ObjectPool<Shader::IR::Inst> insts3;
+        Shader::ObjectPool<Shader::IR::Block> blocks3;
+        if (options.int64 && program.info.uses_global_memory && !host.support_int64) {
+            host.support_int64 = true;
+            Shader::Maxwell::Flow::CFG cfg3(env, flow_blocks3,
+                                            env.StartAddress() + (compute ? 0 : sizeof(Shader::ProgramHeader)));
+            ShimLog::conditional_barriers = ShimLog::uniform_barriers = 0;
+            program = translate_all(flow_blocks3, insts3, blocks3, cfg3);
+            out.global_memory_int64 = true;
+        }
         out.conditional_barriers = ShimLog::conditional_barriers;
         out.uniform_barriers = ShimLog::uniform_barriers;
         // Adjuntos del pase leídos en su píxel (Options::input_attachment_handles): cada uno tiene que ser una textura 2D
@@ -1205,6 +1217,7 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
 
         Shader::Profile profile{};
         profile.supported_spirv = options.spirv_version;
+        profile.support_int64 = host.support_int64;  // 0.26z24 (Options::int64)
         profile.unified_descriptor_binding = true;
         profile.support_multi_viewport = true;  // el Adreno lo tiene (y el dispositivo activa todas sus features)
         if (out.layer_cull) profile.max_user_clip_distances = 1;  // la del recorte de tandas (Options::layer_chunk_cull)

@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     }
     // Como en la Flip: arrays bindless al set 1 y NonUniform (el Adreno 650 lo tiene). SIN_BINDLESS=1 / SIN_NONUNIFORM=1:
     // como antes / sin la decoración.
+    options.int64 = getenv("INT64") != nullptr;  // INT64=1: shaderInt64 (untracked global memory)
     options.finite_colors = getenv("FINITOS") != nullptr;  // FINITOS=1: pixel colours kept finite (as on the phone)
     options.precise_trig = getenv("TRIG") != nullptr;
     options.bindless_arrays = !getenv("SIN_BINDLESS");

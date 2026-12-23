@@ -329,6 +329,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
     h.u32(o.uniform_barriers);
     h.u32(o.optimize_stages);
+    if (o.int64) h.u32(0x49363436u);  // 0.26z24: only when on (otherwise the keys stay the same)
     // Switch 2: the translator reads the control section too (stage, attribute and constant layout), so two stages with the
     // same code and constants but another section shared one entry, and a later start could get the other one's translation.
     // (Content only: the section holds no addresses.)
@@ -510,6 +511,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         }
         // <datos>/sin_no_uniforme al traducir: sin la decoración NonUniform (si el driver se lleva mal con ella).
         options.nonuniform_indexing = c->nonuniform_sampled && !NVN_FLAG("sin_no_uniforme");
+        // 64-bit integers for the shaders whose global memory isn't tied to a storage buffer (nvnshader::Options::int64).
+        // <data>/sin_int64 at translation: as before (those accesses read 0).
+        options.int64 = c->int64 && !NVN_FLAG("sin_int64");
     }
     // Bindless de los uniform buffers del juego (arrays hasta el final del cbuf, máscara y sampler fijo del handle; ver
     // nvnshader::Options). <datos>/sin_bindless_arrays al traducir (al arrancar): como antes; los arrays que ya hacía Eden
@@ -595,6 +599,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             nvn::spirv_cache::global().insert(*final_key, out.shader);
             out.cache_key = *final_key;
         }
+        if (ok && out.shader.global_memory_int64)
+            NVN_LOG("shader %016llx (%s): memoria global sin buffer conocido, traducido con enteros de 64 bits\n",
+                    static_cast<unsigned long long>(print), nvnshader::stage_name(out.shader.stage));
         if (ok) note_spirv_opt(print, out.shader);
     }
     // Reemplazo: <datos>/spirv_reemplazo/<huella>.spv, el mismo SPIR-V (mismos recursos y bindings) pasado por spirv-opt
