@@ -1369,7 +1369,7 @@ static void scan_for_gui_owners() {
             const uint64_t at[2] = {vbase + (vused > 32 ? vused - 32 : 0), ibase + (iused > 32 ? iused - 32 : 0)};
             NVN_LOG("trampa de acceso: vértices %#llx (+%#x usados), índices %#llx (+%#x usados)\n",
                     static_cast<unsigned long long>(vbase), vused, static_cast<unsigned long long>(ibase), iused);
-            for (int round = 0; round < 12; round++) {
+            for (int round = 0; round < (NVN_FLAG("trampas_staging_gui") ? 12 : 0); round++) {  // 0.26z2: only on request
                 for (uint64_t x : at)
                     if (x) nnsdk::watch::debug_trap_access(x);
                 usleep(25000);

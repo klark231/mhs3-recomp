@@ -129,6 +129,64 @@ nvn::Boolean nvnQueueInitialize(void* queue, const QueueBuilder*) {
 }
 void nvnQueueFinalize(void* queue) { g_queues.destroy(queue); }
 
+// MH Stories 3: the GUI writes its vertices and indices into CPU staging buffers (its allocator at *(main+0xc03acf8):
+// vertices +0x18 base, +0x28 bytes used; indices +0x30, +0x40) and draws them from GPU buffers that mirror those offsets
+// (a 1 MB vertex buffer, stride 20; a 256 KB index buffer), which on the console get the staging's bytes in a way this
+// runtime does not reproduce (0.26o-0.26z: nothing ever writes them, so every GUI draw read 0xffff indices and zero
+// vertices: no logos, no video, no menus). Until that path is found, the copy is made here, before each submission: the
+// GPU buffers are learned from the GUI's own draws (the first index address that reads 0xffff and the 1 MB vertex buffer
+// bound with it). <data>/sin_copia_gui: off.
+namespace {
+std::atomic<uint64_t> g_gui_vb{0}, g_gui_ib{0};
+void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
+    static const bool off = NVN_FLAG("sin_copia_gui");
+    if (off) return;
+    // Learn the GPU buffers once.
+    if (!g_gui_vb.load(std::memory_order_relaxed) || !g_gui_ib.load(std::memory_order_relaxed)) {
+        uint64_t vb0 = 0, vb0_size = 0;
+        for (const nvn::CommandList* list : lists)
+            for (const nvn::Command& c : list->commands) {
+                if (const auto* b = std::get_if<nvn::cmd::BindVertexBuffers>(&c); b && b->first == 0 && b->ranges.size()) {
+                    vb0 = b->ranges[0].address, vb0_size = b->ranges[0].size;
+                } else if (const auto* d = std::get_if<nvn::cmd::Draw>(&c);
+                           d && d->index_type == 1 && !d->indirect && d->index_address && vb0_size == 0x100000) {
+                    uint16_t first = 0;
+                    memcpy(&first, reinterpret_cast<const void*>(d->index_address), 2);
+                    if (first != 0xffff) continue;
+                    const uint64_t ib = g_gui_ib.load(std::memory_order_relaxed);
+                    if (!ib || d->index_address < ib) g_gui_ib.store(d->index_address, std::memory_order_relaxed);
+                    g_gui_vb.store(vb0, std::memory_order_relaxed);
+                }
+            }
+        static bool told = false;
+        if (!told && g_gui_vb.load() && g_gui_ib.load()) {
+            told = true;
+            NVN_LOG("copia de la GUI: buffers de GPU %#llx (vértices) y %#llx (índices)\n",
+                    static_cast<unsigned long long>(g_gui_vb.load()), static_cast<unsigned long long>(g_gui_ib.load()));
+        }
+    }
+    const uint64_t gv = g_gui_vb.load(std::memory_order_relaxed), gi = g_gui_ib.load(std::memory_order_relaxed);
+    if (!gv || !gi) return;
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return;
+    const auto* vbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x18);
+    const auto* ibase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x30);
+    const uint32_t vused = *reinterpret_cast<const uint32_t*>(alloc + 0x28), icap = *reinterpret_cast<const uint32_t*>(alloc + 0x38);
+    const uint32_t iused = *reinterpret_cast<const uint32_t*>(alloc + 0x40), vcap = *reinterpret_cast<const uint32_t*>(alloc + 0x20);
+    if (!vbase || !ibase || vused > vcap || iused > icap) return;
+    const size_t vn = std::min<size_t>(vused, 0x100000), in = std::min<size_t>(iused, 0x40000);
+    if (vn) memcpy(reinterpret_cast<void*>(gv), vbase, vn);
+    if (in) memcpy(reinterpret_cast<void*>(gi), ibase, in);
+    static int told2 = 0;
+    if (told2 < 3) {
+        told2++;
+        NVN_LOG("copia de la GUI: %zu bytes de vértices de %p y %zu de índices de %p\n", vn, static_cast<const void*>(vbase), in,
+                static_cast<const void*>(ibase));
+    }
+}
+}  // namespace
+
 void nvnQueueSubmitCommands(void* queue, int count, const uint64_t* handles) {
     if (!g_queues.get(queue)) return;
     std::vector<const nvn::CommandList*> lists;
@@ -143,6 +201,7 @@ void nvnQueueSubmitCommands(void* queue, int count, const uint64_t* handles) {
         for (const nvn::Command& c : list->commands)
             if (const auto* d = std::get_if<nvn::cmd::Draw>(&c); d && d->index_type >= 0 && !d->indirect)
                 nvn::probe_indices("enviado", d->index_address, d->index_type, d->count, d->base_vertex);
+    gui_staging_upload(lists);
     const auto diag_t0 = std::chrono::steady_clock::now();
     nvn::execute(lists);
     if (diag_syncs())
