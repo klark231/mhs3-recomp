@@ -169,50 +169,95 @@ bool gui_staging(GuiStaging& g) {
     return true;
 }
 // The lists' UpdateBuffer pairs (CommandList::gui_update) get this moment's staging: the frame these lists draw.
+// 0.26z12: whole frames of the staging. The allocator is emptied at main+0x47ec28 (str wzr, [x25, #0x28]: the frame's
+// GUI is all built by then) and a built-in hook there (loader/probe.cpp) keeps a copy of what it held: frame `epoch`,
+// numbered by those resets. A list records the epoch it was recorded in (CommandList::gui_epoch, cmdbuf.cpp). At
+// submission, if the allocator hasn't been emptied since, the staging is that frame's and is copied now; if it has, the
+// staging is already being filled with the next frame's GUI (what still jumped with 0.26z11) and the copy kept at the
+// first reset after the recording is the list's frame. <data>/gui_epoca_anterior: the copy kept at the reset before the
+// recording instead (if the lists are recorded a frame late). <data>/sin_gancho_gui (at start): no copies, as 0.26z11.
+uint8_t* gui_copy_buffer(size_t size);
+struct GuiFrame {
+    uint64_t epoch = 0;
+    std::vector<uint8_t> v, i;
+};
+std::mutex g_gui_frames_mutex;
+GuiFrame g_gui_frames[4];
+std::atomic<uint64_t> g_gui_epoch{0};
+// Each GUI draw's base vertex lowered by its smallest index (see gui_rebase), with the indices it will read.
+void gui_rebase_list(nvn::CommandList* list, uint64_t gi, const uint8_t* is, size_t in, size_t* draws, size_t* changed) {
+    static const bool off = NVN_FLAG("sin_base_gui");
+    if (off || list->gui_rebased) return;
+    list->gui_rebased = true;
+    for (nvn::Command& cmd : list->commands) {
+        auto* d = std::get_if<nvn::cmd::Draw>(&cmd);
+        if (!d || d->index_type != 1 || d->indirect || d->count <= 0 || d->index_address < gi || d->index_address >= gi + 0x40000)
+            continue;
+        const uint64_t off = d->index_address - gi;
+        if (off + uint64_t(d->count) * 2 > in) continue;
+        const auto* idx = reinterpret_cast<const uint16_t*>(is + off);
+        uint32_t lo = 0xffff;
+        for (int k = 0; k < d->count; k++)
+            if (idx[k] != 0xffff) lo = std::min<uint32_t>(lo, idx[k]);
+        (*draws)++;
+        if (lo == 0xffff || lo == 0) continue;
+        d->base_vertex -= static_cast<int>(lo);
+        (*changed)++;
+    }
+}
 void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
-    GuiStaging g;
-    bool read = false, ok = false;
+    static const bool earlier = NVN_FLAG("gui_epoca_anterior");
+    const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
+    size_t draws = 0, changed = 0, from_frame = 0, from_now = 0;
     for (const nvn::CommandList* c : lists) {
         if (c->gui_update < 0 || static_cast<size_t>(c->gui_update) + 1 >= c->commands.size()) continue;
         auto* list = const_cast<nvn::CommandList*>(c);  // ours: the game's handle is the pointer to the list
         auto* uv = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[list->gui_update]);
         auto* ui = std::get_if<nvn::cmd::UpdateBuffer>(&list->commands[list->gui_update + 1]);
         if (!uv || !ui) continue;
-        if (!read) read = true, ok = gui_staging(g);
-        // 0.26z10 (the default): the replay copies the staging as it is when it reaches the list, not as it was at
-        // submission: with the replay done inside the submission (<data>/sincrono) the GUI jumped just the same, so the
-        // geometry is not there yet when the list is submitted (the game fills it later, before the GPU would get there on
-        // the console). The whole capacity, the game may write past what it had used at submission.
-        // <data>/copia_gui_lista_envio: a copy taken at submission, as 0.26z4/z6.
-        // 0.26z11: at submission again by default (the jumping was the base vertices, gui_rebase, which reads the indices
-        // at submission too); <data>/copia_gui_viva: by the replay, as 0.26z10.
-        static const bool live = NVN_FLAG("copia_gui_viva");
-        if (live) {
-            const uint8_t *vs = nullptr, *is = nullptr;
-            size_t vcap = 0, icap = 0;
-            if (!nvn::gui_staging_now(&vs, &vcap, &is, &icap)) continue;
-            uv->size = static_cast<uint32_t>(vcap), uv->data = vs;
-            ui->size = static_cast<uint32_t>(icap), ui->data = is;
-            static int told = 0;
-            if (told < 4) {
-                told++;
-                NVN_LOG("copia de la GUI al reproducirse: %zu bytes de vértices de %p y %zu de índices de %p\n", vcap,
-                        static_cast<const void*>(vs), icap, static_cast<const void*>(is));
+        const uint64_t now = g_gui_epoch.load(std::memory_order_acquire);
+        const uint64_t want = earlier ? list->gui_epoch : list->gui_epoch + 1;  // the reset whose copy is this list's frame
+        uint8_t* bytes = nullptr;
+        size_t vn = 0, in = 0;
+        if (now == list->gui_epoch && !earlier) {  // not emptied since: the staging is this frame's
+            GuiStaging g;
+            if (gui_staging(g)) {
+                vn = g.vn, in = g.in;
+                bytes = gui_copy_buffer(vn + in);
+                memcpy(bytes, g.vbase, vn);
+                memcpy(bytes + vn, g.ibase, in);
+                from_now++;
             }
-            continue;
+        } else {
+            std::lock_guard<std::mutex> lock(g_gui_frames_mutex);
+            for (const GuiFrame& f : g_gui_frames)
+                if (f.epoch == want && want) {
+                    vn = f.v.size(), in = f.i.size();
+                    bytes = gui_copy_buffer(vn + in);
+                    memcpy(bytes, f.v.data(), vn);
+                    memcpy(bytes + vn, f.i.data(), in);
+                    from_frame++;
+                    break;
+                }
         }
-        // Nothing to write (no staging, or empty): 0 bytes, which the replay's memcpy leaves as it is.
-        const size_t vn = ok ? g.vn : 0, in = ok ? g.in : 0;
-        list->gui_bytes.resize(vn + in);
-        if (vn) memcpy(list->gui_bytes.data(), g.vbase, vn);
-        if (in) memcpy(list->gui_bytes.data() + vn, g.ibase, in);
-        uv->size = static_cast<uint32_t>(vn), uv->data = list->gui_bytes.data();
-        ui->size = static_cast<uint32_t>(in), ui->data = list->gui_bytes.data() + vn;
-        static int told = 0;
-        if (told < 4) {
-            told++;
-            NVN_LOG("copia de la GUI en la lista: %zu bytes de vértices y %zu de índices, escritos al reproducirse\n", vn, in);
+        if (!bytes) {  // (no copy of that frame: the staging as it is, as 0.26z11)
+            GuiStaging g;
+            if (!gui_staging(g)) continue;
+            vn = g.vn, in = g.in;
+            bytes = gui_copy_buffer(vn + in);
+            memcpy(bytes, g.vbase, vn);
+            memcpy(bytes + vn, g.ibase, in);
+            from_now++;
         }
+        gui_rebase_list(list, gi, bytes + vn, in, &draws, &changed);
+        uv->size = static_cast<uint32_t>(vn), uv->data = bytes;
+        ui->size = static_cast<uint32_t>(in), ui->data = bytes + vn;
+    }
+    static int told = 0;
+    if ((from_frame || from_now) && told < 12) {
+        told++;
+        NVN_LOG("GUI: %zu listas con su frame guardado, %zu con el staging de ahora (época %llu); %zu draws, %zu con la base "
+                "bajada\n", from_frame, from_now, static_cast<unsigned long long>(g_gui_epoch.load()), draws, changed);
     }
 }
 // 0.26z7: each GUI draw's indices, and the vertices they name, from the staging it was recorded with, read now (the
@@ -349,7 +394,7 @@ void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
 // another element's quads: right shapes in the wrong places, a different mix every frame (what jumped). So each GUI draw's
 // base vertex is lowered by its smallest index: its first index names its batch's first vertex. Once per recording.
 // <data>/sin_base_gui: as before.
-void gui_rebase(const std::vector<const nvn::CommandList*>& lists) {
+[[maybe_unused]] void gui_rebase(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_base_gui");
     if (off) return;
     const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
@@ -454,7 +499,6 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
         nvn::gui_compare(lists);
         gui_ubo_diag(lists);
-        gui_rebase(lists);
         if (nvn::gui_copy_at_submit()) {
             if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
             else gui_fill_draws(lists);
@@ -503,7 +547,37 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
 }
 }  // namespace
 
+// The built-in hook at main+0x47ec28 (loader/probe.cpp): regs as nier_on_probe gets them (x0..x15, x18, x19..x28):
+// x25 is the allocator about to be emptied. Its staging, up to what was used, kept as frame `epoch`.
+extern "C" __attribute__((visibility("default"))) void mhs3_gui_frame_reset(const uint64_t* regs) {
+    const auto* alloc = reinterpret_cast<const uint8_t*>(regs[17 + (25 - 19)]);
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    if (!alloc || alloc != *reinterpret_cast<const uint8_t* const*>(slot)) return;
+    const auto* vbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x18);
+    const auto* ibase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x30);
+    const uint32_t vused = *reinterpret_cast<const uint32_t*>(alloc + 0x28), vcap = *reinterpret_cast<const uint32_t*>(alloc + 0x20);
+    const uint32_t iused = *reinterpret_cast<const uint32_t*>(alloc + 0x40), icap = *reinterpret_cast<const uint32_t*>(alloc + 0x38);
+    const uint64_t epoch = g_gui_epoch.load(std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(g_gui_frames_mutex);
+        GuiFrame& f = g_gui_frames[epoch % 4];
+        f.epoch = epoch;
+        const size_t vn = vbase && vused <= vcap ? std::min<size_t>(vused, 0x100000) : 0;
+        const size_t in = ibase && iused <= icap ? std::min<size_t>(iused, 0x40000) : 0;
+        f.v.assign(vbase, vbase + vn);
+        f.i.assign(ibase, ibase + in);
+    }
+    g_gui_epoch.store(epoch, std::memory_order_release);
+    static int told = 0;
+    if (told < 3) {
+        told++;
+        NVN_LOG("GUI: frame %llu guardado al vaciarse el asignador (%u bytes de vértices, %u de índices)\n",
+                static_cast<unsigned long long>(epoch), vused, iused);
+    }
+}
+
 extern "C++" namespace nvn {
+uint64_t gui_epoch() { return g_gui_epoch.load(std::memory_order_acquire); }
 bool gui_buffers(uint64_t* vertices, uint64_t* indices) {
     *vertices = g_gui_vb.load(std::memory_order_relaxed);
     *indices = g_gui_ib.load(std::memory_order_relaxed);

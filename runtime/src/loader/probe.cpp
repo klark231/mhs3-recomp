@@ -1,5 +1,6 @@
 #include "loader/probe.h"
 #include "nnsdk/ini.h"
+#include "loader/imports.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -20,6 +21,7 @@ namespace probe {
 namespace {
 
 struct Probe {
+    void (*hook)(const uint64_t* regs) = nullptr;  // a built-in hook: called every time, nothing logged
     uint64_t offset;  // en main
     uint32_t limit;
     std::atomic<uint32_t> hits{0};
@@ -54,6 +56,10 @@ uint32_t branch(const void* from, const void* to, uint32_t opcode) {
 extern "C" void nier_on_probe(uint64_t id, const uint64_t* regs, const uint64_t* stub) {
     if (id >= g_count) return;
     Probe& p = g_probes[id];
+    if (p.hook) {
+        p.hook(regs);
+        return;
+    }
     if (p.cond_reg >= 0) {
         // regs: x0..x15, x18, then x19..x28 (x16, x17 aren't there: not allowed in a condition)
         const int r = p.cond_reg;
@@ -98,17 +104,12 @@ bool install(Module& mod, std::string& err) {
     // MH Stories 3 (0.26x): with nothing set, the three functions that build index strips like the GUI's (a base index
     // and the 0xffff restart: main+0x766090, main+0x6d6aef4, main+0x39ce40; one instruction past their pacibsp), 20 each.
     // <data>/sin_sondas_gui: none.
-    if (list.find("main+") == std::string::npos && !nnsdk::ini::on("sin_sondas_gui"))
+    if (list.find("main+") == std::string::npos && nnsdk::ini::on("sondas_gui"))  // 0.26z12: off unless sondas_gui
         // 0.26y: main+0x766090 runs (GameThread and JobThread(High), from main+0x765840); it takes its vertex and index
         // space from the allocator at *(main+0xc03acf8): +0x18 vertex base, +0x20 capacity, +0x28 used (CAS), +0x30 index
         // base, +0x38 / +0x40 the same; on overflow it sets bit 2 of +0xb and writes nothing (main+0x76675c, main+0x766774,
         // then main+0x766788). Probes: the allocator as read (x8), both overflows and the give-up.
         list = "main+0x7661b4 6\nmain+0x7661f4 6\nmain+0x76675c 10\nmain+0x766774 10\nmain+0x766788 10\nmain+0x766248 6\n";
-    if (list.find("main+") == std::string::npos) {
-        printf("[sonda] ninguna\n");
-        return true;
-    }
-    std::istringstream in(list);
     // Al final del área de parches; los stubs de TLS van desde el principio (tls.cpp comprueba que no lleguen).
     uint8_t* area = mod.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize;
     auto* veneer = reinterpret_cast<uint32_t*>(area);
@@ -117,6 +118,42 @@ bool install(Module& mod, std::string& err) {
     const uint64_t slow = reinterpret_cast<uint64_t>(&nier_probe_slow);
     memcpy(&veneer[2], &slow, sizeof slow);
     auto* text = mod.base + mod.seg_off[0];
+    // Built-in hooks (0.26z12), each only if its instruction is the expected one:
+    // MH Stories 3, main+0x47ec28 "str wzr, [x25, #0x28]": the GUI allocator (x25) about to be emptied for a new frame,
+    // the moment its staging holds a whole frame (nvnshim::mhs3_gui_frame_reset, queue.cpp). <data>/sin_gancho_gui: none.
+    struct Builtin {
+        uint64_t offset;
+        uint32_t insn;
+        void (*fn)(const uint64_t*);
+    };
+    // (in libnnsdk, queue.cpp: looked up by name, the loader doesn't link it)
+    const auto gui_reset = reinterpret_cast<void (*)(const uint64_t*)>(nnsdk_symbol("mhs3_gui_frame_reset"));
+    const Builtin builtins[] = {{0x47ec28, 0xB9002B3F, gui_reset}};
+    for (const Builtin& b : builtins) {
+        if (!b.fn || nnsdk::ini::on("sin_gancho_gui") || b.offset >= mod.seg_size[0] || g_count >= 64) continue;
+        auto* site = reinterpret_cast<uint32_t*>(text + b.offset);
+        if (*site != b.insn) continue;
+        auto* stub = reinterpret_cast<uint32_t*>(area + 16 + g_count * 32);
+        const uint32_t id = g_count;
+        stub[0] = 0xA9BE47F0;
+        stub[1] = 0xF9000BFE;
+        stub[2] = 0xD2800010 | id << 5;
+        stub[3] = branch(&stub[3], veneer, 0x94000000);
+        stub[4] = 0xF9400BFE;
+        stub[5] = 0xA8C247F0;
+        stub[6] = *site;
+        stub[7] = branch(&stub[7], site + 1, 0x14000000);
+        g_probes[id].hook = b.fn;
+        g_probes[id].offset = b.offset;
+        *site = branch(site, stub, 0x14000000);
+        printf("[sonda] gancho en main+%#lx\n", static_cast<unsigned long>(b.offset));
+        g_count++;
+    }
+    if (list.find("main+") == std::string::npos) {
+        printf("[sonda] ninguna\n");
+        return true;
+    }
+    std::istringstream in(list);
     std::string line;
     while (std::getline(in, line) && g_count < 64) {
         line.erase(0, line.find_first_not_of(" \t"));

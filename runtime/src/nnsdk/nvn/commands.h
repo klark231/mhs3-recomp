@@ -368,6 +368,7 @@ struct CommandList {
         gui_update = -1;
         gui_draws.clear();
         gui_rebased = false;
+        gui_epoch = 0;
     }
     // MH Stories 3's GUI (queue.cpp, gui_staging_fill): index of the first of two UpdateBuffer commands (vertices, then
     // indices) recorded before this list's first GUI draw, filled at submission with the GUI's staging bytes, which the
@@ -390,6 +391,8 @@ struct CommandList {
     std::vector<GuiDraw> gui_draws;
     // MH Stories 3: its GUI draws' base vertices already made relative to their first index (queue.cpp, gui_rebase)
     bool gui_rebased = false;
+    // MH Stories 3: the GUI frame (resets of its allocator so far) when its first GUI draw was recorded (queue.cpp)
+    uint64_t gui_epoch = 0;
     // UpdateBuffer commands before each GUI draw: vertices, indices, and up to 8 of its uniform buffers (0.26z9).
     static constexpr uint32_t kGuiSlots = 10;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
@@ -547,6 +550,8 @@ bool gui_copy_at_submit();
 // The whole staging per list (the default again in 0.26z10, copied by the replay when it reaches the list; see
 // gui_staging_fill) or, with <data>/copia_gui_por_draw, each draw's bytes from the staging it was recorded with (0.26z7-z9).
 bool gui_copy_whole_list();
+// Resets of the GUI allocator so far (queue.cpp, mhs3_gui_frame_reset)
+uint64_t gui_epoch();
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).
 void gui_note_draw(const CommandList* list, uint64_t index_offset, int count, int base_vertex);
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);

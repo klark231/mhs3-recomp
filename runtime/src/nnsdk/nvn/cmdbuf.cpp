@@ -775,6 +775,7 @@ void gui_draw(void* cmd, int type, int count, uint64_t indices, int base_vertex)
     if (nvn::gui_copy_at_submit()) {
         if (list->gui_update >= 0) return;
         list->gui_update = static_cast<int>(list->commands.size());
+        list->gui_epoch = nvn::gui_epoch();
         add(*list, cmd::UpdateBuffer{gv, 0, nullptr});
         add(*list, cmd::UpdateBuffer{gi, 0, nullptr});
         return;
