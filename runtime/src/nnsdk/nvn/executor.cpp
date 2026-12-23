@@ -13838,6 +13838,12 @@ void Executor::gui_capture_draw(const cmd::Draw& d) {
             const uint32_t type = 2, n = uint32_t(body.size());
             fwrite(&type, 4, 1, gui_cap_), fwrite(&n, 4, 1, gui_cap_), fwrite(body.data(), 1, body.size(), gui_cap_);
         });
+        // 0.26z19: the game's own copies of the GUI batches (type 5: epoch, then records of 16 u64 + bytes)
+        nvn::gui_ring_log([&](uint64_t epoch, const std::vector<uint8_t>& b) {
+            const uint32_t type = 5, n = uint32_t(8 + b.size());
+            fwrite(&type, 4, 1, gui_cap_), fwrite(&n, 4, 1, gui_cap_), fwrite(&epoch, 8, 1, gui_cap_);
+            fwrite(b.data(), 1, b.size(), gui_cap_);
+        });
     }
     if (!gui_cap_) return;
     std::string body;

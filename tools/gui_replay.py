@@ -52,6 +52,18 @@ def parse(path):
             stagings.append({'kind': kind, 'key': key, 'v': bl[0], 'i': bl[1], 'c': bl[2]})
         elif typ == 4:
             bufs['gv'], bufs['gi'] = struct.unpack_from('<QQ', body, 0)
+        elif typ == 5:  # 0.26z19: the game's copies of the GUI batches in one allocator frame
+            epoch, = struct.unpack_from('<Q', body, 0)
+            k, recs = 8, []
+            while k + 128 <= len(body):
+                h = struct.unpack_from('<16Q', body, k)
+                size = h[0] >> 32
+                n = min(size, 0x10000)
+                recs.append({'kind': h[0] & 0xffffffff, 'size': size, 'dest': h[1], 'src': h[2], 'S': h[3:10],
+                             'off68': h[10], 'off70': h[11], 'x18': h[12], 'vbase': h[13], 'ibase': h[14], 'epoch': h[15],
+                             'bytes': body[k + 128:k + 128 + n]})
+                k += 128 + n
+            bufs.setdefault('ring', {})[epoch] = recs
         elif typ == 3:
             key, w, h, fmt, bpb, bw, bh = struct.unpack_from('<Q6I', body, 0)
             bl, _ = blocks(body, 32, 1)

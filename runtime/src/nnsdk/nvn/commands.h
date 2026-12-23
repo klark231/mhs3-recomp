@@ -578,6 +578,8 @@ bool gui_constants(const void* data, size_t size, void* out);
 // the frames kept at the allocator's resets, newest first (fn(epoch, v, i, c)).
 bool gui_capture_on();
 void gui_capture_record(CommandList* list, int count, uint64_t indices, int base_vertex);
+// DEPURACIÓN: the game's copies of the GUI batches of the last frames (0.26z19, queue.cpp ring_note), for the capture
+void gui_ring_log(const std::function<void(uint64_t, const std::vector<uint8_t>&)>& fn);
 void gui_kept_frames(const std::function<void(uint64_t, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
                                               const std::vector<uint8_t>&)>& fn);
 // DEPURACIÓN: a GUI draw as recorded (its indices and first vertices then), compared at submission (gui_compare).

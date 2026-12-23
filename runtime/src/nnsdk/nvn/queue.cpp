@@ -187,6 +187,43 @@ struct GuiFrame {
 std::mutex g_gui_frames_mutex;
 GuiFrame g_gui_frames[4];
 std::atomic<uint64_t> g_gui_epoch{0};
+// DEPURACIÓN (<data>/captura_gui, 0.26z19): the game's own copies of the GUI batches (mhs3_gui_ring_*), per frame of the
+// allocator (its resets), the last 4, for the capture (gui_ring_log): each one's header and bytes, to see offline where
+// the draws' base vertices and index offsets point.
+struct RingLog {
+    uint64_t epoch = ~uint64_t{0};
+    std::vector<uint8_t> b;
+};
+std::mutex g_ring_log_mutex;
+RingLog g_ring_log[4];
+void ring_note(uint32_t kind, uint64_t dest, uint64_t src, uint32_t size, const uint64_t* regs) {
+    const uint64_t epoch = g_gui_epoch.load(std::memory_order_acquire);
+    const uint64_t got = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0x8c507b8;
+    const auto* var = *reinterpret_cast<const uint64_t* const*>(got);
+    const auto* S = var ? reinterpret_cast<const uint8_t*>(*var) : nullptr;
+    uint64_t head[16] = {};
+    head[0] = kind | uint64_t{size} << 32;
+    head[1] = dest, head[2] = src;
+    if (S)
+        for (int k = 0; k < 7; k++) head[3 + k] = *reinterpret_cast<const uint64_t*>(S + 0xa10 + 8 * k);  // +0xa10..+0xa40
+    const auto* x18 = reinterpret_cast<const uint8_t*>(regs[16]);
+    if (x18) head[10] = *reinterpret_cast<const uint64_t*>(x18 + 0x68), head[11] = *reinterpret_cast<const uint64_t*>(x18 + 0x70);
+    head[12] = regs[16];
+    {  // the GUI allocator's staging bases now (src is in them)
+        const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+        if (const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot))
+            head[13] = *reinterpret_cast<const uint64_t*>(alloc + 0x18), head[14] = *reinterpret_cast<const uint64_t*>(alloc + 0x30);
+    }
+    head[15] = epoch;
+    const uint32_t n = std::min<uint32_t>(size, 0x10000);
+    std::lock_guard<std::mutex> lock(g_ring_log_mutex);
+    RingLog& r = g_ring_log[epoch % 4];
+    if (r.epoch != epoch) r.epoch = epoch, r.b.clear();
+    if (r.b.size() > (4u << 20)) return;
+    r.b.insert(r.b.end(), reinterpret_cast<const uint8_t*>(head), reinterpret_cast<const uint8_t*>(head) + sizeof head);
+    if (src) r.b.insert(r.b.end(), reinterpret_cast<const uint8_t*>(src), reinterpret_cast<const uint8_t*>(src) + n);
+    else r.b.insert(r.b.end(), n, 0);
+}
 // Each GUI draw's base vertex lowered by its smallest index (see gui_rebase), with the indices it will read.
 void gui_rebase_list(nvn::CommandList* list, uint64_t gi, const uint8_t* is, size_t in, size_t* draws, size_t* changed) {
     static const bool off = NVN_FLAG("sin_base_gui");
@@ -661,6 +698,10 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_ring_indices(con
     const uint64_t* hi = regs + 17;  // x19..x28
     const uint64_t dst = hi[28 - 19], bytes = hi[24 - 19];
     g_ring_idst.store(dst, std::memory_order_relaxed);
+    if (nvn::gui_capture_on()) {
+        const uint64_t batch = hi[0];
+        ring_note(0, dst, batch ? *reinterpret_cast<const uint64_t*>(batch + 0x48) : 0, static_cast<uint32_t>(bytes), regs);
+    }
     static std::atomic<int> told{0};
     if (told.fetch_add(1) < 4)
         NVN_LOG("GUI (juego): %llu bytes de índices copiados a %#llx\n", static_cast<unsigned long long>(bytes),
@@ -670,6 +711,16 @@ extern "C" __attribute__((visibility("default"))) void mhs3_gui_ring_vertices(co
     const uint64_t* hi = regs + 17;
     const uint64_t dst = hi[25 - 19], batch = hi[0];
     g_ring_vdst.store(dst, std::memory_order_relaxed);
+    if (nvn::gui_capture_on() && batch)
+        ring_note(1, dst, *reinterpret_cast<const uint64_t*>(batch + 0x40), *reinterpret_cast<const uint32_t*>(batch + 0x30), regs);
+    static std::atomic<uint64_t> calls{0};
+    if (const uint64_t c = calls.fetch_add(1); c % 4000 == 3999 && c < 4000 * 24) {
+        uint64_t gv = 0, gi = 0;
+        nvn::gui_buffers(&gv, &gi);
+        NVN_LOG("GUI (juego): vértices a %#llx (GPU de la GUI %#llx, índices %#llx, los últimos del juego a %#llx)\n",
+                static_cast<unsigned long long>(dst), static_cast<unsigned long long>(gv), static_cast<unsigned long long>(gi),
+                static_cast<unsigned long long>(g_ring_idst.load(std::memory_order_relaxed)));
+    }
     static std::atomic<int> told{0};
     if (told.fetch_add(1) < 4) {
         const uint32_t size = batch ? *reinterpret_cast<const uint32_t*>(batch + 0x30) : 0;
@@ -778,6 +829,11 @@ void gui_capture_record(CommandList* list, int count, uint64_t indices, int base
         if ((last + 1) * 20 <= vcap) r.vtx.assign(vs + first * 20, vs + (last + 1) * 20);
     }
     list->gui_rec.push_back(std::move(r));
+}
+void gui_ring_log(const std::function<void(uint64_t, const std::vector<uint8_t>&)>& fn) {
+    std::lock_guard<std::mutex> lock(g_ring_log_mutex);
+    for (const RingLog& r : g_ring_log)
+        if (r.epoch != ~uint64_t{0} && !r.b.empty()) fn(r.epoch, r.b);
 }
 void gui_kept_frames(const std::function<void(uint64_t, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
                                               const std::vector<uint8_t>&)>& fn) {
