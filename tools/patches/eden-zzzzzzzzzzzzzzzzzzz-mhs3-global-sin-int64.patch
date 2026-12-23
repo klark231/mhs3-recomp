@@ -1,0 +1,237 @@
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -947,9 +947,14 @@
+ }
+ 
+ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
+-    if (!info.uses_global_memory || !profile.support_int64) {
++    if (!info.uses_global_memory) {
+         return;
+     }
++    // Without Int64 (most Qualcomm drivers) the address is a uvec2 (low, high word: what LowerInt64ToInt32 leaves),
++    // compared against each storage buffer's range with 32-bit words and a carry, instead of reading 0.
++    const bool wide{profile.support_int64};
++    global_address_type = wide ? U64 : U32[2];
++    const Id addr_type{global_address_type};
+     using DefPtr = Id StorageDefinitions::*;
+     const Id zero{u32_zero_value};
+     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
+@@ -969,19 +974,38 @@
+                                                      zero, ssbo_size_cbuf_offset)};
+ 
+             const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
+-            const Id unaligned_addr{OpBitcast(U64, OpLoad(U32[2], ssbo_addr_pointer))};
+-            const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
+-            const Id ssbo_size{OpUConvert(U64, OpLoad(U32[1], ssbo_size_pointer))};
+-            const Id ssbo_end{OpIAdd(U64, ssbo_addr, ssbo_size)};
+-            const Id cond{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, ssbo_addr),
+-                                       OpULessThan(U1, addr, ssbo_end))};
++            Id cond{}, ssbo_offset{};
++            if (wide) {
++                const Id unaligned_addr{OpBitcast(U64, OpLoad(U32[2], ssbo_addr_pointer))};
++                const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
++                const Id ssbo_size{OpUConvert(U64, OpLoad(U32[1], ssbo_size_pointer))};
++                const Id ssbo_end{OpIAdd(U64, ssbo_addr, ssbo_size)};
++                cond = OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, ssbo_addr), OpULessThan(U1, addr, ssbo_end));
++                ssbo_offset = OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr));
++            } else {
++                const Id base{OpLoad(U32[2], ssbo_addr_pointer)};
++                const Id base_lo{OpBitwiseAnd(U32[1], OpCompositeExtract(U32[1], base, 0u),
++                                              Const(static_cast<u32>(ssbo_align_mask)))};
++                const Id base_hi{OpCompositeExtract(U32[1], base, 1u)};
++                const Id size{OpLoad(U32[1], ssbo_size_pointer)};
++                const Id end_lo{OpIAdd(U32[1], base_lo, size)};
++                const Id end_hi{OpIAdd(U32[1], base_hi,
++                                       OpSelect(U32[1], OpULessThan(U1, end_lo, base_lo), Const(1u), zero))};
++                const Id lo{OpCompositeExtract(U32[1], addr, 0u)};
++                const Id hi{OpCompositeExtract(U32[1], addr, 1u)};
++                const Id at_or_after{OpLogicalOr(U1, OpUGreaterThan(U1, hi, base_hi),
++                    OpLogicalAnd(U1, OpIEqual(U1, hi, base_hi), OpUGreaterThanEqual(U1, lo, base_lo)))};
++                const Id before_end{OpLogicalOr(U1, OpULessThan(U1, hi, end_hi),
++                    OpLogicalAnd(U1, OpIEqual(U1, hi, end_hi), OpULessThan(U1, lo, end_lo)))};
++                cond = OpLogicalAnd(U1, at_or_after, before_end);
++                ssbo_offset = OpISub(U32[1], lo, base_lo);  // inside the buffer: the low words' difference
++            }
+             const Id then_label{OpLabel()};
+             const Id else_label{OpLabel()};
+             OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
+             OpBranchConditional(cond, then_label, else_label);
+             AddLabel(then_label);
+             const Id ssbo_id{ssbos[index].*ssbo_member};
+-            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr))};
+             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
+             const Id ssbo_pointer{OpAccessChain(element_pointer, ssbo_id, zero, ssbo_index)};
+             callback(ssbo_pointer);
+@@ -989,9 +1013,9 @@
+         }
+     }};
+     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
+-        const Id function_type{TypeFunction(type, U64)};
++        const Id function_type{TypeFunction(type, addr_type)};
+         const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone, function_type)};
+-        const Id addr{OpFunctionParameter(U64)};
++        const Id addr{OpFunctionParameter(addr_type)};
+         define_body(ssbo_member, addr, element_pointer, shift,
+                     [&](Id ssbo_pointer) { OpReturnValue(OpLoad(type, ssbo_pointer)); });
+         OpReturnValue(ConstantNull(type));
+@@ -999,9 +1023,9 @@
+         return func_id;
+     }};
+     const auto define_write{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
+-        const Id function_type{TypeFunction(void_id, U64, type)};
++        const Id function_type{TypeFunction(void_id, addr_type, type)};
+         const Id func_id{OpFunction(void_id, spv::FunctionControlMask::MaskNone, function_type)};
+-        const Id addr{OpFunctionParameter(U64)};
++        const Id addr{OpFunctionParameter(addr_type)};
+         const Id data{OpFunctionParameter(type)};
+         define_body(ssbo_member, addr, element_pointer, shift, [&](Id ssbo_pointer) {
+             OpStore(ssbo_pointer, data);
+@@ -1037,10 +1061,10 @@
+         const Id increment_function{CasFunction(*this, Operation::Increment, U32[1])};
+         const Id decrement_function{CasFunction(*this, Operation::Decrement, U32[1])};
+         for (size_t kind = 0; kind < global_atomic_funcs.size(); ++kind) {
+-            const Id function_type{TypeFunction(U32[1], U64, U32[1])};
++            const Id function_type{TypeFunction(U32[1], addr_type, U32[1])};
+             global_atomic_funcs[kind] =
+                 OpFunction(U32[1], spv::FunctionControlMask::MaskNone, function_type);
+-            const Id addr{OpFunctionParameter(U64)};
++            const Id addr{OpFunctionParameter(addr_type)};
+             const Id data{OpFunctionParameter(U32[1])};
+             define_body(&StorageDefinitions::U32, addr, storage_types.U32.element, 2, [&](Id ssbo_pointer) {
+                 if (kind < operations.size()) {
+@@ -1072,9 +1096,9 @@
+     if (info.uses_global_subword_write) {
+         // 8 and 16 bit stores through a raw address replace the field inside the containing aligned
+         // word with a compare-exchange loop, so neighbouring invocations cannot lose each other's bytes.
+-        const Id function_type{TypeFunction(void_id, U64, U32[1], U32[1], U32[1])};
++        const Id function_type{TypeFunction(void_id, addr_type, U32[1], U32[1], U32[1])};
+         write_global_subword_func = OpFunction(void_id, spv::FunctionControlMask::MaskNone, function_type);
+-        const Id addr{OpFunctionParameter(U64)};
++        const Id addr{OpFunctionParameter(addr_type)};
+         const Id value{OpFunctionParameter(U32[1])};
+         const Id bit_offset{OpFunctionParameter(U32[1])};
+         const Id bit_count{OpFunctionParameter(U32[1])};
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -341,6 +341,7 @@
+ 
+     Id write_storage_cas_loop_func{};
+ 
++    Id global_address_type{};  // U64, or uvec2 without Int64; 0 when the shader has no raw global memory
+     Id load_global_func_u32{};
+     Id load_global_func_u32x2{};
+     Id load_global_func_u32x4{};
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+@@ -77,14 +77,26 @@
+                        bit_count);
+ }
+ 
++// The containing aligned word's address and the address's low word, with a 64-bit address or a uvec2 (no Int64).
++Id GlobalAlignedWord(EmitContext& ctx, Id address) {
++    if (ctx.global_address_type.value == ctx.U64.value)
++        return ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}));
++    const Id low{ctx.OpCompositeExtract(ctx.U32[1], address, 0u)};
++    return ctx.OpCompositeInsert(ctx.U32[2], ctx.OpBitwiseAnd(ctx.U32[1], low, ctx.Const(~3u)), address, 0u);
++}
++Id GlobalLowWord(EmitContext& ctx, Id address) {
++    return ctx.global_address_type.value == ctx.U64.value ? ctx.OpUConvert(ctx.U32[1], address)
++                                               : ctx.OpCompositeExtract(ctx.U32[1], address, 0u);
++}
++
+ // Sub-word stores through a raw 64-bit address update the containing aligned word atomically.
+ void WriteGlobalSubword(EmitContext& ctx, Id address, Id value, u32 bits) {
+-    if (!ctx.profile.support_int64) {
++    if (!Sirit::ValidId(ctx.global_address_type)) {
+         LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+         return;
+     }
+-    const Id aligned{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
+-    const Id low{ctx.OpUConvert(ctx.U32[1], address)};
++    const Id aligned{GlobalAlignedWord(ctx, address)};
++    const Id low{GlobalLowWord(ctx, address)};
+     const Id byte_in_word{ctx.OpBitwiseAnd(ctx.U32[1], low, ctx.Const(bits == 8 ? 3u : 2u))};
+     const Id shift{ctx.OpShiftLeftLogical(ctx.U32[1], byte_in_word, ctx.Const(3u))};
+     ctx.OpFunctionCall(ctx.void_id, ctx.write_global_subword_func, aligned, value, shift, ctx.Const(bits));
+@@ -93,13 +105,13 @@
+ // Sub-word loads through a raw 64-bit address read the containing aligned word and extract the
+ // element (little endian); a naturally aligned element never straddles two words.
+ Id LoadGlobalSubword(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
+-    if (!ctx.profile.support_int64) {
++    if (!Sirit::ValidId(ctx.global_address_type)) {
+         LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+         return ctx.Const(0u);
+     }
+-    const Id aligned{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
++    const Id aligned{GlobalAlignedWord(ctx, address)};
+     const Id word{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, aligned)};
+-    const Id low{ctx.OpUConvert(ctx.U32[1], address)};
++    const Id low{GlobalLowWord(ctx, address)};
+     const Id byte_in_word{ctx.OpBitwiseAnd(ctx.U32[1], low, ctx.Const(bits == 8 ? 3u : 2u))};
+     const Id shift{ctx.OpShiftLeftLogical(ctx.U32[1], byte_in_word, ctx.Const(3u))};
+     const Id count{ctx.Const(bits)};
+@@ -125,7 +137,7 @@
+ }
+ 
+ Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         return ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address);
+     }
+     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+@@ -133,7 +145,7 @@
+ }
+ 
+ Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         return ctx.OpFunctionCall(ctx.U32[2], ctx.load_global_func_u32x2, address);
+     }
+     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+@@ -141,7 +153,7 @@
+ }
+ 
+ Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         return ctx.OpFunctionCall(ctx.U32[4], ctx.load_global_func_u32x4, address);
+     }
+     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+@@ -165,7 +177,7 @@
+ }
+ 
+ void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u32, address, value);
+         return;
+     }
+@@ -173,7 +185,7 @@
+ }
+ 
+ void EmitWriteGlobal64(EmitContext& ctx, Id address, Id value) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u32x2, address, value);
+         return;
+     }
+@@ -181,7 +193,7 @@
+ }
+ 
+ void EmitWriteGlobal128(EmitContext& ctx, Id address, Id value) {
+-    if (ctx.profile.support_int64) {
++    if (Sirit::ValidId(ctx.global_address_type)) {
+         ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u32x4, address, value);
+         return;
+     }
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
+@@ -55,7 +55,7 @@
+ }
+ 
+ Id GlobalAtomic32(EmitContext& ctx, size_t kind, Id address, Id value) {
+-    if (!ctx.profile.support_int64) {
++    if (!Sirit::ValidId(ctx.global_address_type) || !Sirit::ValidId(ctx.global_atomic_funcs[kind])) {
+         LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+         return ctx.Const(0u);
+     }

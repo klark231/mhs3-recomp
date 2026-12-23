@@ -28,7 +28,7 @@ struct VkContext {
     // VK_EXT_descriptor_indexing con shaderSampledImageArrayNonUniformIndexing: los arrays bindless (decals, sondas) se
     // indexan por píxel con NonUniform (nvnshader::Options::nonuniform_indexing).
     bool nonuniform_sampled = false;
-    bool int64 = false;  // shaderInt64 (0.26z24: shaders with untracked global memory, nvnshader::Options::int64)
+    bool int64 = false;  // shaderInt64 (0.26z24, with con_int64: shaders with untracked global memory, nvnshader::Options::int64)
     // VK_EXT_custom_border_color (sin formato) y VK_EXT_sampler_filter_minmax: bordes exactos y reducción MIN/MAX.
     bool custom_border_color = false, filter_minmax = false;
     // VK_KHR_sampler_mirror_clamp_to_edge activa: VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE es válido (los wraps
