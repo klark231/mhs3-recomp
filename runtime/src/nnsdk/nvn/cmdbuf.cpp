@@ -1325,6 +1325,49 @@ NVN_PROC(nvnCommandBufferDiscardColor);
 NVN_PROC(nvnCommandBufferDiscardDepthStencil);
 NVN_PROC(nvnCommandBufferDrawTexture);
 
+// DEPURACIÓN (probe_indices): every 8-byte aligned word in the process that points into the GUI's index pages (the
+// draws' address, +-64 KB) or its vertex buffer (0x680d500000 + 1 MB): the GUI renderer's own records of those buffers,
+// with the words around them, to see what CPU pointer the game keeps next to the GPU address it draws from.
+static void scan_for_gui_pointers(uint64_t gpu_address) {
+    const uint64_t ilo = (gpu_address & ~0xffffull) - 0x10000, ihi = ilo + 0x30000;
+    const uint64_t vlo = 0x680d500000ull, vhi = vlo + (1u << 20);
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    std::vector<uint64_t> chunk((1u << 20) / 8);
+    char line[512];
+    int hits = 0;
+    while (fgets(line, sizeof line, maps) && hits < 48) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3 || perms[0] != 'r' || perms[1] != 'w') continue;
+        if (hi - lo > (8ull << 30) || strstr(line, "/dev/") || strstr(line, ".so")) continue;
+        for (uint64_t at = lo; at < hi && hits < 48; at += 1u << 20) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(hi - at, 1u << 20));
+            iovec local{chunk.data(), want}, remote{reinterpret_cast<void*>(at), want};
+            const ssize_t got = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+            if (got <= 0) continue;
+            const size_t words = static_cast<size_t>(got) / 8;
+            for (size_t k = 0; k < words && hits < 48; k++) {
+                const uint64_t v = chunk[k];
+                if (!((v >= ilo && v < ihi) || (v >= vlo && v < vhi))) continue;
+                const uint64_t where = at + k * 8;
+                if (where >= 0x680d400000ull && where < 0x6810000000ull) continue;  // inside the buffers themselves
+                hits++;
+                std::string around;
+                for (size_t j = k >= 4 ? k - 4 : 0; j < std::min(words, k + 6); j++) {
+                    char w[24];
+                    snprintf(w, sizeof w, j == k ? " [%llx]" : " %llx", static_cast<unsigned long long>(chunk[j]));
+                    around += w;
+                }
+                NVN_LOG("punteros de la GUI: %#llx guarda %#llx:%s\n", static_cast<unsigned long long>(where),
+                        static_cast<unsigned long long>(v), around.c_str());
+            }
+        }
+    }
+    fclose(maps);
+    NVN_LOG("punteros de la GUI: %d\n", hits);
+}
+
 // DEPURACIÓN (probe_indices): the scan of every readable mapping for GUI-like indices, on its own thread.
 static void scan_for_gui_indices(uint64_t gpu_address) {
     static const uint16_t two_quads[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
@@ -1378,6 +1421,7 @@ static void scan_for_gui_indices(uint64_t gpu_address) {
     }
     fclose(maps);
     NVN_LOG("busca índices de la GUI: %d encontrados en %llu MB leídos\n", hits, static_cast<unsigned long long>(scanned >> 20));
+    scan_for_gui_pointers(gpu_address);
 }
 
 // DEPURACIÓN: see commands.h.
