@@ -592,6 +592,7 @@ Result MediaExtractor::Initialize(void*, unsigned long work_size, unsigned long 
 Result MediaExtractor::Finalize() {
     if (!impl_) return ResultSuccess;
     std::lock_guard lock(impl_->m);
+    if (impl_->ex || impl_->stream) printf("[movie2] MediaExtractor %p: Finalize tras %d muestras\n", this, impl_->reads);
     impl_->close();
     return ResultSuccess;
 }
@@ -834,6 +835,7 @@ Result MediaExtractor::Start() {
 
 Result MediaExtractor::Stop() {
     std::lock_guard lock(impl_->m);
+    printf("[movie2] Stop tras %d muestras\n", impl_->reads);
     impl_->started = false;
     return ResultSuccess;
 }
@@ -1438,6 +1440,7 @@ nn::Result init_decoder(const void* type, int codec, int w, int h, int out_forma
 }
 
 nn::Result finalize_decoder(const void* type) {
+    printf("[movie2] Finalize decoder %p\n", type);
     VideoDecoder* d = nullptr;
     {
         std::lock_guard lock(g_decoders_m);
@@ -1471,6 +1474,7 @@ nn::Result start_decoder(const void* type) {
     return nn::ResultSuccess;
 }
 nn::Result stop_decoder(const void* type) {
+    printf("[movie2] Stop decoder %p\n", type);
     if (VideoDecoder* d = decoder_of(type)) d->halt();
     return nn::ResultSuccess;
 }
@@ -1535,6 +1539,8 @@ nn::Result release(const void* type, unsigned int index, nn::gs::NativeSyncHandl
     if (!d) return {kResultFailed};
     std::lock_guard lock(d->m);
     d->handed.push_back(index);
+    static std::atomic<int> logged{0};
+    if (log_first(logged, 6)) printf("[movie2] Release del buffer %u (el juego ya mostró el frame)\n", index);
     return nn::ResultSuccess;
 }
 

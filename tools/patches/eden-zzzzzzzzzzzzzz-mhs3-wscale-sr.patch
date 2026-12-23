@@ -1,0 +1,17 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -1760,6 +1760,14 @@
+         }
+         case 0x919: case 0x9c3: { // S2R / S2UR thread, workgroup and geometry invocation identities.
+             const u32 special = insn.Bits(72, 8);
++            if ((special == 30 || special == 31) && !insn.words[1] && insn.words[2] == (special << 8)) {
++                // SR_WSCALEFACTOR_XY / _Z (viewport W scaling, which NVN never turns on here): zero. MH Stories 3
++                // reads it in its vertex shaders; Maxwell's decoder has no such register.
++                const u32 target = opcode == 0x9c3 ? uniform_register(static_cast<u32>(dest)) : static_cast<u32>(dest);
++                if (target == ~0U || target >= 255) return fail(index, "native uniform special destination");
++                mov_imm(target, 0);
++                break;
++            }
+             if (insn.words[1] || insn.words[2] != (special << 8) ||
+                 (special != 0 && special != 17 && special != 29 && special != 33 && special != 34 && special != 35 &&
+                  special != 37 && special != 38 && special != 39 &&
