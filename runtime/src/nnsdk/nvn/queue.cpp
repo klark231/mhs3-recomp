@@ -255,11 +255,77 @@ void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
                 static_cast<const void*>(now_v));
     }
 }
+// DEPURACIÓN (0.26z8): the GUI draws still jump with the right geometry, so their constants are suspect: the allocator
+// has a third staging (+0x48 base, +0x50 capacity, +0x58 used) that nothing copies either. For the first submissions with
+// several GUI draws: the allocator's header, and for the first GUI draws, every uniform buffer bound to them (stage,
+// slot, address, size, first words now) and whether those first 16 bytes are somewhere in the constants staging.
+void gui_ubo_diag(const std::vector<const nvn::CommandList*>& lists) {
+    static int submissions = 0, seen = 0, logged = 0;
+    const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
+    size_t gui_draws = 0;
+    for (const nvn::CommandList* list : lists)
+        for (const nvn::Command& c : list->commands)
+            if (const auto* d = std::get_if<nvn::cmd::Draw>(&c); d && d->index_type == 1 && d->index_address >= gi &&
+                                                                  d->index_address < gi + 0x40000)
+                gui_draws++;
+    if (gui_draws < 8) return;
+    // The first two such submissions, and two later ones (the menus, when they jump)
+    seen++;
+    if (!(seen <= 2 || seen == 120 || seen == 121) || logged >= 4) return;
+    logged++, submissions++;
+    const uint64_t slot = reinterpret_cast<uint64_t>(nnsdk::host().main_base) + 0xc03acf8;
+    const auto* alloc = *reinterpret_cast<const uint8_t* const*>(slot);
+    if (!alloc) return;
+    const auto* hdr = reinterpret_cast<const uint64_t*>(alloc);
+    NVN_LOG("GUI ubo: asignador %p: %llx %llx %llx %llx | %llx %llx %llx %llx | %llx %llx %llx %llx | %llx %llx\n",
+            static_cast<const void*>(alloc), (unsigned long long)hdr[0], (unsigned long long)hdr[1], (unsigned long long)hdr[2],
+            (unsigned long long)hdr[3], (unsigned long long)hdr[4], (unsigned long long)hdr[5], (unsigned long long)hdr[6],
+            (unsigned long long)hdr[7], (unsigned long long)hdr[8], (unsigned long long)hdr[9], (unsigned long long)hdr[10],
+            (unsigned long long)hdr[11], (unsigned long long)hdr[12], (unsigned long long)hdr[13]);
+    const auto* cbase = *reinterpret_cast<const uint8_t* const*>(alloc + 0x48);
+    const uint32_t cused = *reinterpret_cast<const uint32_t*>(alloc + 0x58);
+    nvn::BufferRange ubo[6][16] = {};
+    int shown = 0;
+    for (const nvn::CommandList* list : lists)
+        for (const nvn::Command& c : list->commands) {
+            if (const auto* b = std::get_if<nvn::cmd::BindUniformBuffers>(&c)) {
+                for (size_t k = 0; k < b->ranges.size(); k++)
+                    if (b->stage >= 0 && b->stage < 6 && b->first + k < 16) ubo[b->stage][b->first + k] = b->ranges[k];
+                continue;
+            }
+            const auto* d = std::get_if<nvn::cmd::Draw>(&c);
+            if (!d || d->index_type != 1 || d->index_address < gi || d->index_address >= gi + 0x40000 || shown >= 10) continue;
+            shown++;
+            for (int st = 0; st < 6; st++)
+                for (int k = 0; k < 16; k++) {
+                    const nvn::BufferRange& r = ubo[st][k];
+                    if (!r.address) continue;
+                    uint32_t w[4] = {};
+                    memcpy(w, reinterpret_cast<const void*>(r.address), 16);
+                    long found = -1;
+                    if (cbase && cused >= 16)
+                        for (uint32_t o = 0; o + 16 <= cused; o += 4)
+                            if (!memcmp(cbase + o, w, 16)) {
+                                found = o;
+                                break;
+                            }
+                    float m[16] = {};  // vec4 8..11: the vertex shader's per-element matrix (f3e6dd31b181fb36)
+                    if (r.size >= 192) memcpy(m, reinterpret_cast<const void*>(r.address + 128), 64);
+                    NVN_LOG("GUI ubo: draw %d (+%#llx) etapa %d ubo%d %#llx (%llu bytes): %08x %08x %08x %08x | en el staging de "
+                            "constantes (%p, %u usados): %s%lx | +128: %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g\n",
+                            shown, static_cast<unsigned long long>(d->index_address - gi), st, k,
+                            static_cast<unsigned long long>(r.address), static_cast<unsigned long long>(r.size), w[0], w[1], w[2],
+                            w[3], static_cast<const void*>(cbase), cused, found < 0 ? "no" : "+", found < 0 ? 0ul : static_cast<unsigned long>(found),
+                            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+                }
+        }
+}
 void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     static const bool off = NVN_FLAG("sin_copia_gui");
     if (off) return;
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
         nvn::gui_compare(lists);
+        gui_ubo_diag(lists);
         if (nvn::gui_copy_at_submit()) {
             if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
             else gui_fill_draws(lists);
