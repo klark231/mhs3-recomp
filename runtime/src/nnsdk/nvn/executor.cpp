@@ -6934,6 +6934,28 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
             format = format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
         vkGetPhysicalDeviceFormatProperties(c->gpu, format, &fp);
     }
+    // A BGRA8 image (IMAGE flag) the GPU can't store to (Adreno: no STORAGE on B8G8R8A8): made as RGBA8 instead, which
+    // can be. The channels a shader sees are the same either way (a BGRA8 texture reads back r, g, b, a in that order);
+    // only the bytes in memory are in another order, and these are GPU-only targets (COMPRESSIBLE too), so nothing reads
+    // them from the CPU. Copies to or from BGRA8 images become blits, which convert. MH Stories 3's GUI composite
+    // (a6624ae259215886) writes the GUI over the scene's 1280x720 BGRA8 this way; without it the write went to the spare
+    // image ("imagen sin STORAGE") and no GUI ever reached the screen. <data>/sin_bgra_como_rgba: as before.
+    if ((t.desc.flags & kTextureFlagImage) && (t.desc.flags & 0x8) && !bcn_kind &&
+        (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB) &&
+        !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !NVN_FLAG("sin_bgra_como_rgba")) {
+        VkFormatProperties rgba{};
+        vkGetPhysicalDeviceFormatProperties(c->gpu, VK_FORMAT_R8G8B8A8_UNORM, &rgba);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((rgba.optimalTilingFeatures & need) == need) {
+            format = format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            vkGetPhysicalDeviceFormatProperties(c->gpu, format, &fp);
+            static int told = 0;
+            if (nvn::first_times(told, 8))
+                NVN_LOG("imagen BGRA8 %dx%d (flags 0x%x) como RGBA8: la GPU no guarda en BGRA8\n", t.desc.width, t.desc.height,
+                        t.desc.flags);
+        }
+    }
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
         !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         NVN_LOG("formato %s sin soporte de imagen en la GPU\n", f->name);
@@ -8437,6 +8459,14 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& requested, bool at
                                    bcn::texel_bytes(bcn::kind_of(want)) == bcn::texel_bytes(static_cast<bcn::Kind>(t.bcn))
                                ? plain
                                : vi.format;
+                }
+                // A BGRA8 texture made as RGBA8 (ensure_image: no STORAGE on BGRA8): its BGRA8 views are RGBA8 too, as
+                // the shader sees the same channels.
+                if (const FormatInfo* own = format_info(t.desc.format);
+                    own && (own->vk == VK_FORMAT_B8G8R8A8_UNORM || own->vk == VK_FORMAT_B8G8R8A8_SRGB) &&
+                    (t.vk_format == VK_FORMAT_R8G8B8A8_UNORM || t.vk_format == VK_FORMAT_R8G8B8A8_SRGB)) {
+                    if (want == VK_FORMAT_B8G8R8A8_UNORM) want = VK_FORMAT_R8G8B8A8_UNORM;
+                    else if (want == VK_FORMAT_B8G8R8A8_SRGB) want = VK_FORMAT_R8G8B8A8_SRGB;
                 }
                 vi.format = want;
             }
