@@ -1,0 +1,20 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -1758,6 +1758,17 @@
+             }
+             break;
+         }
++        case 0x80d: { // MH Stories 3's vertex cull test (after six FSETP clip-plane predicates, a 0x80d pair and @P0 EXIT).
++            // The opcode is undocumented; the pair writes PT, then P0 from the sign bit, and P0 skips the vertex outputs.
++            // Lowered as "never cull": a predicate destination becomes false, the PT form does nothing. The vertex then
++            // always writes its outputs, which the rasterizer clips anyway.
++            const u32 target = insn.Bits(81, 3);
++            if (insn.Bits(84, 3) != 7) return fail(index, "native 0x80d with a second predicate");
++            if (target != 7)
++                emit(0x5090000000000000ULL | predicate | (u64{target} << 3) | 7 | (u64{0xf} << 12) |
++                     (u64{7} << 29) | (u64{7} << 39));
++            break;
++        }
+         case 0x919: case 0x9c3: { // S2R / S2UR thread, workgroup and geometry invocation identities.
+             const u32 special = insn.Bits(72, 8);
+             if ((special == 30 || special == 31) && !insn.words[1] && insn.words[2] == (special << 8)) {
