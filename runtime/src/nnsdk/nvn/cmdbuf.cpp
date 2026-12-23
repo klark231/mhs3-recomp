@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1324,10 +1325,59 @@ NVN_PROC(nvnCommandBufferDiscardColor);
 NVN_PROC(nvnCommandBufferDiscardDepthStencil);
 NVN_PROC(nvnCommandBufferDrawTexture);
 
+// DEPURACIÓN (probe_indices): the scan of every readable mapping for GUI-like indices, on its own thread.
+static void scan_for_gui_indices(uint64_t gpu_address) {
+    static const uint16_t two_quads[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
+    const auto* pattern = reinterpret_cast<const uint8_t*>(two_quads);
+    const size_t plen = sizeof two_quads;
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    NVN_LOG("busca índices de la GUI: empieza (los de la GPU en %#llx)\n", static_cast<unsigned long long>(gpu_address));
+    std::vector<uint8_t> chunk((1u << 20) + plen);
+    char line[512];
+    int hits = 0;
+    uint64_t scanned = 0;
+    while (fgets(line, sizeof line, maps) && hits < 24) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3 || perms[0] != 'r') continue;
+        if (hi - lo > (8ull << 30)) continue;  // reserved spans
+        if (strstr(line, "[vvar]") || strstr(line, "/dev/") || strstr(line, ".so") || strstr(line, ".apk")) continue;
+        for (uint64_t at = lo; at < hi && hits < 24; at += 1u << 20) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(hi - at, (1u << 20) + plen));
+            iovec local{chunk.data(), want}, remote{reinterpret_cast<void*>(at), want};
+            const ssize_t got = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+            if (got < static_cast<ssize_t>(plen)) continue;
+            scanned += static_cast<uint64_t>(got);
+            for (const uint8_t* q = chunk.data(); hits < 24;) {
+                q = static_cast<const uint8_t*>(memmem(q, static_cast<size_t>(got) - (q - chunk.data()), pattern, plen));
+                if (!q || q - chunk.data() >= (1 << 20)) break;
+                const uint64_t where = at + static_cast<uint64_t>(q - chunk.data());
+                if ((where & 1) == 0) {
+                    hits++;
+                    char tail[128];
+                    snprintf(tail, sizeof tail, "%s", line);
+                    if (char* nl = strchr(tail, '\n')) *nl = 0;
+                    NVN_LOG("busca índices de la GUI: %#llx (región %s)\n", static_cast<unsigned long long>(where), tail);
+                }
+                q += 2;
+            }
+        }
+    }
+    fclose(maps);
+    NVN_LOG("busca índices de la GUI: %d encontrados en %llu MB leídos\n", hits, static_cast<unsigned long long>(scanned >> 20));
+}
+
 // DEPURACIÓN: see commands.h.
 void nvn::probe_indices(const char* when, uint64_t address, int type, int count, int base_vertex) {
     static const bool off = NVN_FLAG("sin_sonda_indices");
     if (off || !address || type < 0 || type > 2) return;
+    // Once, at the 3000th recorded indexed draw: where in the whole process do GUI-like indices live? The GUI's index
+    // buffers stay 0xffff at their GPU address and no CPU write ever reaches that page (the write trap never fires), so
+    // the game may be writing them through another mapping of the same memory. The scan looks for the u16 sequence
+    // 0 1 2 3 0xffff 4 5 6 7 (a strip of two quads, as the GUI draws) in every readable mapping and logs the hits.
+    static std::atomic<int> recorded{0};
+    if (!strcmp(when, "grabado") && recorded.fetch_add(1) == 3000) std::thread(scan_for_gui_indices, address).detach();
     // 24 of each stage: the same draws (the first of the run) are seen grabbed, submitted and replayed.
     static std::mutex m;
     static std::vector<std::pair<std::string, int>> counts;
