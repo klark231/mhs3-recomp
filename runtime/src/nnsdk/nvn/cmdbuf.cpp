@@ -1325,10 +1325,63 @@ NVN_PROC(nvnCommandBufferDiscardColor);
 NVN_PROC(nvnCommandBufferDiscardDepthStencil);
 NVN_PROC(nvnCommandBufferDrawTexture);
 
+// DEPURACIÓN (probe_indices, 0.26w): the game's own objects for the GUI's two buffers (the x19 of their clear at start,
+// the same addresses every run): their first 0x100 bytes, then every word in the process that points at one of them, with
+// the 12 words before it (an object's vtable in main, its other fields): the GUI renderer that owns them.
+static void dump_words(const char* what, uint64_t at, size_t n) {
+    std::vector<uint64_t> w(n);
+    iovec l{w.data(), n * 8}, r{reinterpret_cast<void*>(at), n * 8};
+    if (syscall(SYS_process_vm_readv, getpid(), &l, 1, &r, 1, 0) != static_cast<ssize_t>(n * 8)) {
+        NVN_LOG("%s %#llx: no se puede leer\n", what, static_cast<unsigned long long>(at));
+        return;
+    }
+    for (size_t k = 0; k < n; k += 8) {
+        std::string row;
+        for (size_t j = k; j < std::min(n, k + 8); j++) {
+            char b[24];
+            snprintf(b, sizeof b, " %llx", static_cast<unsigned long long>(w[j]));
+            row += b;
+        }
+        NVN_LOG("%s %#llx +0x%zx:%s\n", what, static_cast<unsigned long long>(at), k * 8, row.c_str());
+    }
+}
+static void scan_for_gui_owners() {
+    const uint64_t objects[2] = {0x68921c71d0ull, 0x68921c7310ull};  // vertices, indices (0.26u/0.26v: the same every run)
+    for (uint64_t o : objects) dump_words("objeto de buffer de la GUI", o, 32);
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    std::vector<uint64_t> chunk((1u << 20) / 8);
+    char line[512];
+    int hits = 0;
+    while (fgets(line, sizeof line, maps) && hits < 24) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3 || perms[0] != 'r' || perms[1] != 'w') continue;
+        if (hi - lo > (8ull << 30) || strstr(line, "/dev/") || strstr(line, ".so")) continue;
+        for (uint64_t at = lo; at < hi && hits < 24; at += 1u << 20) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(hi - at, 1u << 20));
+            iovec local{chunk.data(), want}, remote{reinterpret_cast<void*>(at), want};
+            const ssize_t got = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+            if (got <= 0) continue;
+            const size_t words = static_cast<size_t>(got) / 8;
+            for (size_t k = 0; k < words && hits < 24; k++) {
+                if (chunk[k] != objects[0] && chunk[k] != objects[1]) continue;
+                hits++;
+                const uint64_t where = at + k * 8;
+                NVN_LOG("dueño de la GUI: %#llx guarda %#llx\n", static_cast<unsigned long long>(where),
+                        static_cast<unsigned long long>(chunk[k]));
+                dump_words("dueño de la GUI, alrededor", where - 12 * 8, 20);
+            }
+        }
+    }
+    fclose(maps);
+    NVN_LOG("dueño de la GUI: %d\n", hits);
+}
+
 // DEPURACIÓN (probe_indices): every 8-byte aligned word in the process that points into the GUI's index pages (the
 // draws' address, +-64 KB) or its vertex buffer (0x680d500000 + 1 MB): the GUI renderer's own records of those buffers,
 // with the words around them, to see what CPU pointer the game keeps next to the GPU address it draws from.
-static void scan_for_gui_pointers(uint64_t gpu_address) {
+[[maybe_unused]] static void scan_for_gui_pointers(uint64_t gpu_address) {
     const uint64_t ilo = 0x680f000000ull, ihi = ilo + (4u << 20);  // the GUI index pool, whole
     const uint64_t vlo = 0x680d400000ull, vhi = vlo + (4u << 20);  // the vertex pool, whole
     FILE* maps = fopen("/proc/self/maps", "r");
@@ -1451,7 +1504,9 @@ void nvn::probe_indices(const char* when, uint64_t address, int type, int count,
     const int nth = !strcmp(when, "grabado") ? recorded.fetch_add(1) : -1;
     // 0.26u: the index scan is done (a generic quad list, not the GUI's); only the pointer scan now, and earlier, so its
     // record traps have time to fire before the run ends.
-    if (nth == 1500) std::thread(scan_for_gui_pointers, address).detach();
+    // 0.26v: the records that scan found are this runtime's own (recorded draws in the game's command memory, written
+    // from libnnsdk); now the game's objects for the two buffers and who holds them.
+    if (nth == 1500) std::thread(scan_for_gui_owners).detach();
     // From the 3000th on (well after the pools' first fill), a write trap on the index page of every 50th draw that
     // still reads the restart value, 8 at most: whether anything at all writes the GUI's indices once the game runs.
     if (nth >= 3000 && nth % 50 == 0 && !NVN_FLAG("sin_trampa_indices")) {
