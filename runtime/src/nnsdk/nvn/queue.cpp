@@ -184,7 +184,9 @@ void gui_staging_fill(const std::vector<const nvn::CommandList*>& lists) {
         // geometry is not there yet when the list is submitted (the game fills it later, before the GPU would get there on
         // the console). The whole capacity, the game may write past what it had used at submission.
         // <data>/copia_gui_lista_envio: a copy taken at submission, as 0.26z4/z6.
-        static const bool live = !NVN_FLAG("copia_gui_lista_envio");
+        // 0.26z11: at submission again by default (the jumping was the base vertices, gui_rebase, which reads the indices
+        // at submission too); <data>/copia_gui_viva: by the replay, as 0.26z10.
+        static const bool live = NVN_FLAG("copia_gui_viva");
         if (live) {
             const uint8_t *vs = nullptr, *is = nullptr;
             size_t vcap = 0, icap = 0;
@@ -339,6 +341,48 @@ void gui_fill_draws(const std::vector<const nvn::CommandList*>& lists) {
                 ubo_copies, ubo_skipped);
     }
 }
+// 0.26z11: the GUI's draws name their vertices twice. Its builder (main+0x6eca4) takes, for each batch of n quads, 80·n
+// bytes of vertices and 10·n of indices from the staging (atomically: several threads build), and writes the indices
+// from a counter kept in the object (main+0x6eda8: [obj+0x10], +4 a quad) that is not reset between its batches: a text
+// drawn a glyph at a time has "0 1 2 3", "4 5 6 7", "8 9 10 11"... And each draw's base vertex is its own batch's first
+// vertex (the trace: base 100, 104, 108 with indices 40, 44, 48). Base plus index then lands 40 vertices further on, in
+// another element's quads: right shapes in the wrong places, a different mix every frame (what jumped). So each GUI draw's
+// base vertex is lowered by its smallest index: its first index names its batch's first vertex. Once per recording.
+// <data>/sin_base_gui: as before.
+void gui_rebase(const std::vector<const nvn::CommandList*>& lists) {
+    static const bool off = NVN_FLAG("sin_base_gui");
+    if (off) return;
+    const uint64_t gi = g_gui_ib.load(std::memory_order_relaxed);
+    const uint8_t *vs = nullptr, *is = nullptr;
+    size_t vcap = 0, icap = 0;
+    if (!gi || !nvn::gui_staging_now(&vs, &vcap, &is, &icap)) return;
+    size_t changed = 0, draws = 0;
+    for (const nvn::CommandList* c : lists) {
+        if (c->gui_rebased) continue;
+        auto* list = const_cast<nvn::CommandList*>(c);  // ours: the game's handle is the pointer to the list
+        list->gui_rebased = true;
+        for (nvn::Command& cmd : list->commands) {
+            auto* d = std::get_if<nvn::cmd::Draw>(&cmd);
+            if (!d || d->index_type != 1 || d->indirect || d->count <= 0 || d->index_address < gi || d->index_address >= gi + 0x40000)
+                continue;
+            const uint64_t off = d->index_address - gi;
+            if (off + uint64_t(d->count) * 2 > icap) continue;
+            const auto* idx = reinterpret_cast<const uint16_t*>(is + off);
+            uint32_t lo = 0xffff;
+            for (int i = 0; i < d->count; i++)
+                if (idx[i] != 0xffff) lo = std::min<uint32_t>(lo, idx[i]);
+            draws++;
+            if (lo == 0xffff || lo == 0) continue;
+            d->base_vertex -= static_cast<int>(lo);
+            changed++;
+        }
+    }
+    static int told = 0;
+    if (draws && told < 8) {
+        told++;
+        NVN_LOG("GUI: %zu draws, %zu con la base bajada a su primer índice\n", draws, changed);
+    }
+}
 // DEPURACIÓN (0.26z8): the GUI draws still jump with the right geometry, so their constants are suspect: the allocator
 // has a third staging (+0x48 base, +0x50 capacity, +0x58 used) that nothing copies either. For the first submissions with
 // several GUI draws: the allocator's header, and for the first GUI draws, every uniform buffer bound to them (stage,
@@ -410,6 +454,7 @@ void gui_staging_upload(const std::vector<const nvn::CommandList*>& lists) {
     if (g_gui_vb.load(std::memory_order_relaxed) && g_gui_ib.load(std::memory_order_relaxed) && !gui_blind()) {
         nvn::gui_compare(lists);
         gui_ubo_diag(lists);
+        gui_rebase(lists);
         if (nvn::gui_copy_at_submit()) {
             if (nvn::gui_copy_whole_list()) gui_staging_fill(lists);
             else gui_fill_draws(lists);

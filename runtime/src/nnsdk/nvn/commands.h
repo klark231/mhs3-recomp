@@ -367,6 +367,7 @@ struct CommandList {
         cpu_capture = false;
         gui_update = -1;
         gui_draws.clear();
+        gui_rebased = false;
     }
     // MH Stories 3's GUI (queue.cpp, gui_staging_fill): index of the first of two UpdateBuffer commands (vertices, then
     // indices) recorded before this list's first GUI draw, filled at submission with the GUI's staging bytes, which the
@@ -387,6 +388,8 @@ struct CommandList {
         int count, base_vertex;
     };
     std::vector<GuiDraw> gui_draws;
+    // MH Stories 3: its GUI draws' base vertices already made relative to their first index (queue.cpp, gui_rebase)
+    bool gui_rebased = false;
     // UpdateBuffer commands before each GUI draw: vertices, indices, and up to 8 of its uniform buffers (0.26z9).
     static constexpr uint32_t kGuiSlots = 10;
     // Pinta en una textura que la CPU va a leer de su memoria (Xenoblade DE: la captura de la miniatura de la partida,
