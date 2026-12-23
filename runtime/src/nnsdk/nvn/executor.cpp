@@ -16187,9 +16187,28 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
         std::shared_lock cache_lock(pipeline_cache_lock_);
         r = make_compute_pipeline(stripped ? cs.stripped_module : cs.module, l.pipeline, pipeline_cache_, p);
     }
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS) {
         NVN_LOG("vkCreateComputePipelines: %s (compute %016llx%s)\n", vk_result_name(r), static_cast<unsigned long long>(cs.print),
                 stripped ? ", variante recortada" : "");
+        // 0.26z28: the stock Adreno driver refuses some of MH Stories 3's compute shaders (VK_ERROR_UNKNOWN) as spirv-opt
+        // leaves them; their dispatches are skipped, and the indirect draws whose arguments they write read garbage.
+        // The shader goes into <data>/sin_spirv_opt_huellas, so the next start translates it without spirv-opt (its
+        // own cache key) and the driver gets the other form. <data>/sin_reintento_spirv: not written.
+        static std::mutex m;
+        static std::set<uint64_t> written;
+        if (r == VK_ERROR_UNKNOWN && !NVN_FLAG("sin_reintento_spirv")) {
+            std::lock_guard lock(m);
+            if (written.insert(cs.print).second) {
+                const char* data = getenv("NIER_DATA");
+                if (FILE* f = fopen((std::string(data ? data : ".") + "/sin_spirv_opt_huellas").c_str(), "a")) {
+                    fprintf(f, "%016llx\n", static_cast<unsigned long long>(cs.print));
+                    fclose(f);
+                    NVN_LOG("compute %016llx: a sin_spirv_opt_huellas; al arrancar otra vez se traduce sin spirv-opt\n",
+                            static_cast<unsigned long long>(cs.print));
+                }
+            }
+        }
+    }
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;
