@@ -230,7 +230,7 @@ uint32_t nvnEventGetValue(const void* event) {
 // NVNeventSignalMode: WRITE 0, ADD 1. Desde la CPU, al momento.
 void nvnEventSignal(void* event, int mode, uint32_t value) {
     if (Event* e = g_events.get(event)) {
-        nvn::note_event_signaler(e->value);
+        nvn::note_event_signaler(e->value, true);
         nvn::signal_event_value(e->value, mode, value);
     }
 }
@@ -374,16 +374,21 @@ void nvn::signal_event_value(uint32_t* value, int mode, uint32_t v) {
 }
 namespace {
 std::mutex g_signalers_m;
-std::unordered_set<const uint32_t*> g_signalers;
+std::unordered_set<const uint32_t*> g_signalers, g_cpu_signalers;
 }  // namespace
-void nvn::note_event_signaler(const uint32_t* value) {
+void nvn::note_event_signaler(const uint32_t* value, bool cpu) {
     if (!value) return;
     std::lock_guard lock(g_signalers_m);
     g_signalers.insert(value);
+    if (cpu) g_cpu_signalers.insert(value);
 }
 bool nvn::event_has_signaler(const uint32_t* value) {
     std::lock_guard lock(g_signalers_m);
     return g_signalers.count(value) != 0;
+}
+bool nvn::event_has_cpu_signaler(const uint32_t* value) {
+    std::lock_guard lock(g_signalers_m);
+    return g_cpu_signalers.count(value) != 0;
 }
 uint32_t* nvn::event_value(const void* event) {
     Event* e = g_events.get(event);

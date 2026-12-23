@@ -6731,17 +6731,16 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, cmd::Downsample>) {
                 downsample(v);
             } else if constexpr (std::is_same_v<T, cmd::Event>) {
-                if (v.wait)
+                if (v.wait) {
                     wait_event(v);
-                else
+                } else {
                     note_event_signaler(v.value);  // (a signal that has actually run, not just been recorded)
-                    {
-                        static int logged = 0;
-                        if (nvn::first_times(logged, 16))
-                            NVN_LOG("SignalEvent en %p: %s %u (valía %u)\n", static_cast<const void*>(v.value),
-                                    v.mode == 1 ? "suma" : "escribe", v.v, __atomic_load_n(v.value, __ATOMIC_ACQUIRE));
-                    }
+                    static int logged = 0;
+                    if (nvn::first_times(logged, 16))
+                        NVN_LOG("SignalEvent en %p: %s %u (valía %u)\n", static_cast<const void*>(v.value),
+                                v.mode == 1 ? "suma" : "escribe", v.v, __atomic_load_n(v.value, __ATOMIC_ACQUIRE));
                     signal_event_value(v.value, v.mode, v.v);  // como ReportValue: en orden, al reproducir
+                }
             } else if constexpr (std::is_same_v<T, cmd::SampleMask>) {
                 st_.sample_mask = v.mask;
             } else if constexpr (std::is_same_v<T, cmd::AlphaRef>) {
@@ -11316,6 +11315,17 @@ void Executor::wait_event(const cmd::Event& e) {
         if (told.size() < 32 && told.insert(e.value).second)
             NVN_LOG("WaitEvent: nada señala el evento en %p (espera %s %u, vale %u): no se espera\n",
                     static_cast<const void*>(e.value), e.mode == 1 ? ">=" : "==", e.v, __atomic_load_n(e.value, __ATOMIC_ACQUIRE));
+        return;
+    }
+    // Lo señala un SignalEvent de la GPU que aún no se ha reproducido: la reproducción es un solo hilo (este) y va en el
+    // orden de envío, así que esa señal llega después de esta espera y esperarla solo agota el plazo. MH Stories 3: un
+    // WaitEvent de la cola de cómputo antes de su SignalEvent en la otra cola, 100 ms en cada envío (6 fps, negro).
+    // Solo se espera lo que puede llegar mientras: una señal desde la CPU (nvnEventSignal).
+    if (!wait_mute && !nvn::event_has_cpu_signaler(e.value)) {
+        static std::atomic<int> told{0};
+        if (nvn::first_times(told, 8))
+            NVN_LOG("WaitEvent: el evento en %p (vale %u, espera %s %u) lo señala la GPU más adelante en los envíos: no se espera\n",
+                    static_cast<const void*>(e.value), __atomic_load_n(e.value, __ATOMIC_ACQUIRE), e.mode == 1 ? ">=" : "==", e.v);
         return;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);

@@ -492,8 +492,9 @@ uint32_t* event_value(const void* event);
 void signal_event_value(uint32_t* value, int mode, uint32_t v);
 // Whether anything has ever signalled this event value: a SignalEvent the executor has replayed or an nvnEventSignal from
 // the CPU (queue.cpp). A queue wait on one never signalled would only run out its time limit.
-void note_event_signaler(const uint32_t* value);
+void note_event_signaler(const uint32_t* value, bool cpu = false);
 bool event_has_signaler(const uint32_t* value);
+bool event_has_cpu_signaler(const uint32_t* value);  // nvnEventSignal desde la CPU
 bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 // solapar_frame (queue.cpp, el sync de nvnWindowAcquireTexture): espera solo a que el ejecutor haya reproducido ese envío
 // (lo que leía de la memoria del juego ya está copiado), no a que la GPU lo termine. false si vence el plazo.

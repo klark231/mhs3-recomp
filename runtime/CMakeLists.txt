@@ -24,6 +24,7 @@ add_subdirectory(${EXTERNAL}/libadrenotools adrenotools)
 add_library(nnsdk SHARED
   src/nnsdk/account.cpp
   src/nnsdk/audio.cpp
+  src/nnsdk/audio_stream.cpp
   src/nnsdk/audio_renderer.cpp
   src/nnsdk/irsensor.cpp
   src/nnsdk/pl.cpp
