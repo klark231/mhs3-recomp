@@ -166,12 +166,32 @@ def sdf_shaders(d):
     return out
 
 
+def carve(d):
+    """NVN2 control sections anywhere in d, each followed by its code area (as in a BNSH or a pipeline cache)"""
+    out = []
+    k = d.find(CTL_MAGIC + b'\xc9\0\0\0')
+    while k >= 0 and len(out) < 4096:
+        ctl = d[k:k + CTL_SIZE]
+        if len(ctl) == CTL_SIZE:
+            end = struct.unpack_from('<I', ctl, 0x44)[0]
+            own = struct.unpack_from('<I', ctl, 0x30)[0] or CTL_SIZE
+            code = d[k + own:k + own + end]
+            if 0 < end <= 0x200000 and len(code) == end:
+                out.append((len(out), 'carved', ctl, code))
+        k = d.find(CTL_MAGIC + b'\xc9\0\0\0', k + 4)
+    return out
+
+
 def main():
     global ZSTD
     ap = argparse.ArgumentParser()
     ap.add_argument('romfs')
     ap.add_argument('out')
     ap.add_argument('--part', type=int, default=90, help='MB per zip')
+    ap.add_argument('--survey', action='store_true',
+                    help='only count the entries by their first 4 bytes (and SDF versions and layouts) into survey.txt')
+    ap.add_argument('--carve', action='store_true',
+                    help='also look for NVN2 control sections inside every entry of up to 64 MB that is not SDF (slow)')
     a = ap.parse_args()
     ZSTD = zstd_backend()
     paks = sorted(os.path.join(r, n) for r, _, ns in os.walk(a.romfs) for n in ns if n.endswith('.pak'))
@@ -193,6 +213,9 @@ def main():
     index = []
     part, zf, part_bytes = 0, None, 0
     sdf_files = 0
+    magics = {}
+    sdf_kinds = {}
+    carved = 0
     by_pak = {}
     for h, (p, e) in view.items():
         by_pak.setdefault(p, []).append(e)
@@ -203,14 +226,32 @@ def main():
                 if e[3] < 0x18:
                     continue
                 try:
-                    if entry_data(f, e, pak_blocks[p], 4) != b'SDF\0':
-                        continue
+                    head = entry_data(f, e, pak_blocks[p], 8)
+                except Exception as ex:
+                    print(f'  {e[0]:016x}: {ex}')
+                    continue
+                key = head[:4].hex() + ' ' + ''.join(chr(c) if 32 <= c < 127 else '.' for c in head[:4])
+                m = magics.setdefault(key, [0, 0])
+                m[0] += 1
+                m[1] += e[3]
+                is_sdf = head[:4] == b'SDF\0'
+                if not is_sdf and not (a.carve and e[3] <= 64 << 20):
+                    continue
+                try:
                     d = entry_data(f, e, pak_blocks[p])
                 except Exception as ex:
                     print(f'  {e[0]:016x}: {ex}')
                     continue
-                sdf_files += 1
-                shaders = sdf_shaders(d)
+                if is_sdf:
+                    sdf_files += 1
+                    shaders = sdf_shaders(d)
+                    kind = f'version {struct.unpack_from("<H", d, 4)[0]}, {"with" if shaders else "no"} NVN2 stages'
+                    sdf_kinds[kind] = sdf_kinds.get(kind, 0) + 1
+                    if a.survey:
+                        continue
+                else:
+                    shaders = carve(d)
+                    carved += len(shaders)
                 prints = {}
                 for i, st, ctl, code in shaders:
                     pr = fnv(code)
@@ -236,6 +277,17 @@ def main():
                     print(f'  {sdf_files} SDF files, {len(seen)} shaders')
     if zf:
         zf.close()
+    with open(os.path.join(a.out, 'survey.txt'), 'w') as f:
+        f.write(f'{len(view)} entries; by first 4 bytes (count, MB):\n')
+        for k, (n, b) in sorted(magics.items(), key=lambda x: -x[1][0]):
+            f.write(f'{k}\t{n}\t{b / 1048576:.1f}\n')
+        f.write('SDF files:\n')
+        for k, n in sorted(sdf_kinds.items()):
+            f.write(f'{k}\t{n}\n')
+        f.write(f'carved shaders: {carved}\n')
+    print(f'survey.txt in {a.out}')
+    if a.survey:
+        return
     with open(os.path.join(a.out, 'index.tsv'), 'w') as f:
         f.write('print\tstage\tsdf\tentry\tother stages\n')
         f.writelines(index)
