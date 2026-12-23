@@ -1355,6 +1355,18 @@ static void scan_for_gui_indices(uint64_t gpu_address) {
                 const uint64_t where = at + static_cast<uint64_t>(q - chunk.data());
                 if ((where & 1) == 0) {
                     hits++;
+                    if (hits <= 3) {  // the u16 around it, and a write trap on its page: who writes GUI indices there
+                        std::string around;
+                        const uint8_t* from = q - std::min<ptrdiff_t>(q - chunk.data(), 32);
+                        for (const uint8_t* r = from; r + 2 <= q + 48 && r + 2 <= chunk.data() + got; r += 2) {
+                            char w[12];
+                            snprintf(w, sizeof w, r == q ? " [%x" : " %x", r[0] | (r[1] << 8));
+                            around += w;
+                        }
+                        NVN_LOG("busca índices de la GUI: alrededor de %#llx:%s\n", static_cast<unsigned long long>(where),
+                                around.c_str());
+                        if (hits == 1 || hits == 3) nnsdk::watch::debug_trap(where, 2);
+                    }
                     char tail[128];
                     snprintf(tail, sizeof tail, "%s", line);
                     if (char* nl = strchr(tail, '\n')) *nl = 0;
