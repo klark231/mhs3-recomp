@@ -62,6 +62,46 @@ def zstd_backend():
         import pyzstd
         return lambda raw, limit=None: pyzstd.decompress(raw)[:limit] if limit else pyzstd.decompress(raw)
     except ImportError:
+        pass
+    # libzstd through ctypes (no module needed where the library is installed)
+    import ctypes
+    import ctypes.util
+    name = ctypes.util.find_library('zstd') or 'libzstd.so.1'
+    try:
+        lib = ctypes.CDLL(name)
+    except OSError:
+        lib = None
+    if lib:
+        class Buf(ctypes.Structure):
+            _fields_ = [('ptr', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]
+        lib.ZSTD_createDStream.restype = ctypes.c_void_p
+        lib.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]
+        lib.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+        lib.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(Buf), ctypes.POINTER(Buf)]
+        lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        def dec(raw, limit=None):
+            ds = lib.ZSTD_createDStream()
+            lib.ZSTD_initDStream(ds)
+            src = ctypes.create_string_buffer(bytes(raw), len(raw))
+            inb = Buf(ctypes.cast(src, ctypes.c_void_p), len(raw), 0)
+            out = bytearray()
+            chunk = ctypes.create_string_buffer(1 << 20)
+            try:
+                while True:
+                    ob = Buf(ctypes.cast(chunk, ctypes.c_void_p), len(chunk), 0)
+                    r = lib.ZSTD_decompressStream(ds, ctypes.byref(ob), ctypes.byref(inb))
+                    if lib.ZSTD_isError(r):
+                        raise ValueError('zstd error')
+                    out += chunk.raw[:ob.pos]
+                    if limit and len(out) >= limit:
+                        return bytes(out[:limit])
+                    if r == 0 or (inb.pos >= inb.size and ob.pos < ob.size):
+                        return bytes(out)
+            finally:
+                lib.ZSTD_freeDStream(ds)
+        return dec
+    if True:
         def missing(raw, limit=None):
             sys.exit('the PAKs hold zstd data and this Python has no zstd module: pip install zstandard')
         return missing
@@ -111,14 +151,29 @@ def entry_data(f, e, blocks, head=None):
     raw = f.read(stored if not head else min(stored, max(4096, head * 4)))
     if attr & 0xf == 1:
         d = zlib.decompressobj(-15)
-        return d.decompress(raw, want) if head else d.decompress(raw)
+        if not head:
+            return d.decompress(raw)
+        out = d.decompress(raw, want)
+        if len(out) < want and len(raw) < stored:
+            f.seek(off)
+            out = zlib.decompressobj(-15).decompress(f.read(stored), want)
+        return out
     if attr & 0xf == 2:
         if head:
+            # zstd gives nothing until a whole block (up to 128 KB) is in: a short read can decode to 0 bytes, which
+            # filed most SDF files as something else before
+            out = b''
             try:
-                return ZSTD(raw, head)
-            except Exception:  # the frame's start needed more bytes
+                out = ZSTD(raw, head)
+            except Exception:
+                pass
+            if len(out) < want and len(raw) < stored:
                 f.seek(off)
-                return ZSTD(f.read(stored), head)
+                out = ZSTD(f.read(min(stored, 0x40000)), head)
+                if len(out) < want and stored > 0x40000:
+                    f.seek(off)
+                    out = ZSTD(f.read(stored), head)
+            return out
         return ZSTD(raw)
     return None
 
@@ -273,7 +328,7 @@ def main():
                     for st, pr in sts:
                         others = ','.join(f'{s}:{q:016x}' for s, q in sts if q != pr)
                         index.append(f'{pr:016x}\t{st}\t{e[0]:016x}\t{i}\t{others}\n')
-                if sdf_files % 50 == 0:
+                if is_sdf and sdf_files % 50 == 0:
                     print(f'  {sdf_files} SDF files, {len(seen)} shaders')
     if zf:
         zf.close()

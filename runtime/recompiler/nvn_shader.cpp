@@ -129,7 +129,13 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
     std::vector<u32> traps;
     for (u32 k = 0; k < native.size(); k++)
         if (native[k].Bits(0, 12) == 0x95c) traps.push_back(k * sizeof(Instruction));
-    const Shader::Ampere::LoweredProgram lowered = Shader::Ampere::LowerToMaxwell(native, traps, true);
+    Shader::Ampere::LoweredProgram lowered = Shader::Ampere::LowerToMaxwell(native, traps, true);
+    if (!lowered && (lowered.error.find("barrier cancellation") != std::string_view::npos ||
+                     lowered.error.find("reconvergence token") != std::string_view::npos)) {
+        // Convergence barriers the token lowering can't express: without them (LowerToMaxwell's flat_barriers).
+        Shader::Ampere::LoweredProgram flat = Shader::Ampere::LowerToMaxwell(native, traps, true, true);
+        if (flat) lowered = std::move(flat);
+    }
     if (!lowered) {
         char text[160];
         const u32 at = lowered.error_offset / sizeof(Instruction);
@@ -161,6 +167,7 @@ public:
         : code_(code), max_size_(max_size), texture_bound_(compute ? 0 : options.texture_bound_buffer), options_(options) {
         if (options.nvn2_control) {
             nvn2_ = reinterpret_cast<const Nvn2Program*>(code);
+            c0_ = nvn2_compute_c0(options.nvn2_control);
             stage = nvn2_->stage;
             start_address = nvn2_->compute ? sizeof(Shader::ProgramHeader) : 0;
             std::memcpy(&sph, nvn2_->words.data(), sizeof(sph));
@@ -272,9 +279,23 @@ public:
         if (!nvn2_ || !nvn2_->compute || index != 0 || offset < kNvn2ComputeUniformTable ||
             (offset - kNvn2ComputeUniformTable) % 16)
             return std::nullopt;
+        // A shader with push blocks has its uniform entries further on, in the hardware's handle layout
+        // (IndirectConstantHandleBank): what lies at 0x10 + 16·i is pushed data, not a pointer.
+        if (c0_.valid && c0_.ub != kNvn2ComputeUniformTable) return std::nullopt;
         const u32 buffer = (offset - kNvn2ComputeUniformTable) / 16;
         if (buffer < 5 || 3 + buffer >= 18) return std::nullopt;  // banks c0..c17 (Translated::constant_buffer_used)
         return 3 + buffer;
+    }
+    // NVN2 compute: uniform entry j of c0 (Nvn2ComputeC0) holds uniform slot j's bindless constant buffer handle; the
+    // reads through it (cx[URh][...] after ULDC.64 of the entry) become reads of bank 3 + j, which the executor binds
+    // to the game's uniform buffer j.
+    std::optional<u32> IndirectConstantHandleBank(u32 index, u32 offset) const override {
+        if (!nvn2_ || !nvn2_->compute || !c0_.valid || index != 0 || offset < c0_.ub || offset >= c0_.sb ||
+            (offset - c0_.ub) % 16)
+            return std::nullopt;
+        const u32 slot = (offset - c0_.ub) / 16;
+        if (3 + slot >= 21) return std::nullopt;  // the game's 18 uniform slots, banks c3..c20
+        return 3 + slot;
     }
     u32 TranslateProgramAddress(u32 address) const override {
         if (!nvn2_) return address;
@@ -284,6 +305,7 @@ public:
 
 private:
     const Nvn2Program* nvn2_ = nullptr;
+    Nvn2ComputeC0 c0_;
     const uint8_t* code_;
     bool brx_ = false;
     size_t max_size_;
@@ -393,6 +415,7 @@ void list_resources(const Shader::Info& info, uint32_t binding, Translated& out)
         for (uint32_t k = 0; k < d.count; k++) {
             Resource r{Resource::StorageBuffer, binding++, d.cbuf_index, d.cbuf_offset + k * 16, 0};
             r.is_written = d.is_written;
+            r.is_handle = d.is_handle;
             out.resources.push_back(r);
         }
     }
@@ -880,6 +903,19 @@ const char* stage_name(Stage s) {
     return "?";
 }
 
+Nvn2ComputeC0 nvn2_compute_c0(const uint8_t* control) {
+    Nvn2ComputeC0 l;
+    if (!control || control[0x56] != 5) return l;
+    const uint32_t push = (control[0xa9] * 4u + 0xf) & ~0xfu, pushed = (control[0xaa] * 4u + 0xf) & ~0xfu;
+    l.valid = true;
+    l.ubos = control[0xb1], l.ssbos = control[0xb2], l.textures = control[0xb3];
+    l.pb = 0x10 + push;
+    l.ub = l.pb + pushed;
+    l.sb = l.ub + 0x10 * l.ubos;
+    l.hb = l.sb + 0x10 * l.ssbos;
+    return l;
+}
+
 bool is_nvn2_control(const void* control) {
     if (!control) return false;
     const auto* c = static_cast<const uint8_t*>(control);
@@ -925,6 +961,8 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         host.bindless_cbuf_arrays = options.bindless_arrays;
         if (options.bindless_arrays)
             host.max_per_stage_descriptor_sampled_images = host.max_descriptor_set_sampled_images = host.max_per_stage_resources = 4096;
+        // Handles loaded from memory (NVN2's bindless tables): the texture pool as an array (kTexturePoolBank).
+        if (options.bindless_arrays && options.nvn2_control) host.texture_pool_handles = options.texture_pool_handles;
         ShimLog::conditional_barriers = ShimLog::uniform_barriers = 0;
         // Vertex shader doble: VertexA (env) y VertexB (env_b) traducidos por separado y unidos como hace Eden con los
         // dos programas de Maxwell (el epílogo de A y el prólogo de B se quitan y B sigue a A).
@@ -1142,8 +1180,12 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         }
         const Shader::Info& info = program.info;
         out.constant_buffer_mask = info.constant_buffer_mask;
-        for (size_t k = 0; k < 18 && k < info.constant_buffer_used_sizes.size(); k++)
+        for (size_t k = 0; k < std::size(out.constant_buffer_used) && k < info.constant_buffer_used_sizes.size(); k++)
             out.constant_buffer_used[k] = info.constant_buffer_used_sizes[k];
+        if (const Nvn2ComputeC0 l = nvn2_compute_c0(options.nvn2_control); l.valid) {
+            const uint32_t c0[8] = {1, l.pb, l.ub, l.sb, l.hb, l.ubos, l.ssbos, l.textures};
+            std::memcpy(out.nvn2_c0, c0, sizeof c0);
+        }
         for (size_t k = 0; k < 32; k++) {
             if (info.loads.Generic(k)) out.input_generics |= uint64_t{1} << k;
             if (info.stores.Generic(k)) out.output_generics |= uint64_t{1} << k;

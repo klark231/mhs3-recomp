@@ -336,7 +336,7 @@ struct VariantIndex<T, std::variant<Ts...>> {
 };
 template <typename T>
 constexpr size_t kCommandIndex = VariantIndex<T, Command>::value;
-static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::PolygonOffset> == std::variant_size_v<Command> - 1);
+static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::PushConstants> == std::variant_size_v<Command> - 1);
 
 // Mismos targets con las mismas vistas (lo que hay más allá de count no cuenta).
 bool same_targets(const cmd::SetRenderTargets& a, const cmd::SetRenderTargets& b) {
@@ -1489,6 +1489,10 @@ struct QueueState {
     uint32_t stencil_ref[2] = {}, stencil_mask[2] = {0xFF, 0xFF}, stencil_value_mask[2] = {0xFF, 0xFF};
     float blend_color[4] = {};
     float depth_bias[3] = {};  // units, clamp, slope factor (vkCmdSetDepthBias order)
+    // NVN2 push constants (cmd::PushConstants): the graphics stages' six blocks (banks 24..29 in the shaders) and
+    // compute's two (in its c0, Translated::nvn2_c0). They stay until pushed again, as the GPU's state does.
+    uint8_t push_graphics[nvnshader::kNvn2GraphicsPushBlocks * nvnshader::kNvn2PushBlock] = {};
+    uint8_t push_compute[2 * nvnshader::kNvn2PushBlock] = {};
     bool render_enabled = true;
     bool rasterizer_discard = false;  // SetRasterizerDiscard: los draws no rasterizan nada
     bool depth_clamp = false;         // SetDepthClamp (PipelineKey::pass_flags bit 1)
@@ -2065,11 +2069,19 @@ private:
     // 20 bits de abajo, sampler arriba) tras la máscara y el sampler fijo del shader. bindless_set: el set 1 de los arrays
     // con índice dinámico (decals, sondas de reflexión), uno por contenido y envío (bindless_cache_).
     bool resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
-    bool pointer_storage(int stage, const Resource& r, BufferRange& range);
+    bool pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw = nullptr);
+    // NVN2 compute (Translated::nvn2_c0): a storage buffer of the shader's c0 layout (its storage entries, or a handle in
+    // its push blocks). False when the layout doesn't place it (the older c0 tables apply).
+    bool nvn2_compute_storage(const ProgramStage& cs, const Resource& r, BufferRange& range);
+    // NVN2 compute: c0 laid out per shader, over the older tables (see nvn2_compute_storage).
+    void fill_nvn2_compute_c0(const ProgramStage& cs, uint8_t* driver, size_t size);
     std::map<uint64_t, uint64_t> pointer_extents_;  // memory pools seen by pointer_storage: start -> end
     VkDescriptorSetLayout bindless_layout_locked(const nvnshader::Translated* const* shaders);  // con objects_mutex_
     // known: el layout del set 1 si ya se sabe (Layout::bindless); si no, se saca de los shaders.
     VkDescriptorSet bindless_set(const ProgramStage* const* stages, VkDescriptorSetLayout known = VK_NULL_HANDLE);
+    // The texture pool array (nvnshader::kTexturePoolBank): per texture ID, 1 + the sampler ID it was last bound with
+    // (resolve_handle), 0 if never; the pool array pairs each texture with that sampler (sampler 0 otherwise).
+    std::vector<uint16_t> pool_samplers_;
     void drop_bindless(uint64_t address, uint64_t size);
     // Muestreo: subir la textura si cambió (lo del bucle de texturas del draw), su vista con el tipo que declara el shader
     // y la de reserva de ese tipo (un 2D enlazado a un cubo o a una 3D es indefinido).
@@ -4328,7 +4340,7 @@ constexpr const char* kCommandNames[] = {
     "BindVertexStreams", "SetPools", "Stencil", "Draw", "Dispatch", "CopyBuffer", "CopyTexture", "CopyBufferToTexture",
     "Barrier", "ReportCounter", "BlendColor", "RenderEnable", "ReportValue", "ClearBuffer", "BindImage", "ClearTexture",
     "UpdateBuffer", "PrimitiveRestart", "CopyTextureToBuffer", "Downsample", "Event", "SampleMask", "FenceSync",
-    "TransformFeedback", "AlphaRef", "PolygonOffset"};
+    "TransformFeedback", "AlphaRef", "PolygonOffset", "PushConstants"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<Command>);
 
 bool Executor::init() {
@@ -6623,6 +6635,10 @@ void Executor::apply(const Command& c) {
                 st_.restart_index = v.index;
             } else if constexpr (std::is_same_v<T, cmd::PolygonOffset>) {
                 st_.depth_bias[0] = v.units, st_.depth_bias[1] = v.clamp, st_.depth_bias[2] = v.factor;
+            } else if constexpr (std::is_same_v<T, cmd::PushConstants>) {
+                uint8_t* blocks = v.compute ? st_.push_compute : st_.push_graphics;
+                const size_t total = v.compute ? sizeof st_.push_compute : sizeof st_.push_graphics;
+                if (v.offset < total && v.size <= total - v.offset) memcpy(blocks + v.offset, v.data, v.size);
             } else if constexpr (std::is_same_v<T, cmd::FenceSync>) {
                 // Lo pone la cola de envíos al encolar (el ticket del envío): con el envío asíncrono, el juego
                 // puede esperar el sync antes de que esto se reproduzca.
@@ -9888,7 +9904,8 @@ static bool layer_batchable(const Command& c) {
            i == kCommandIndex<cmd::SetPools> || i == kCommandIndex<cmd::Stencil> || i == kCommandIndex<cmd::Barrier> ||
            i == kCommandIndex<cmd::BlendColor> || i == kCommandIndex<cmd::BindImage> ||
            i == kCommandIndex<cmd::PrimitiveRestart> || i == kCommandIndex<cmd::SampleMask> ||
-           i == kCommandIndex<cmd::AlphaRef> || i == kCommandIndex<cmd::PolygonOffset>;
+           i == kCommandIndex<cmd::AlphaRef> || i == kCommandIndex<cmd::PolygonOffset> ||
+           i == kCommandIndex<cmd::PushConstants>;
 }
 
 // Comandos que no son de estado ni draws pero dentro de un grupo de tandas no hacen nada, ni una vez ni repetidos en cada
@@ -11702,13 +11719,18 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
     // Antes no se resolvían (la de reserva, transparente). <datos>/sin_tabla_baja (en vivo): como antes.
     const bool low_table = low_table_ && s != Stage::Compute && bank_ok && r.cbuf_offset >= kLowTextureHandleBase &&
                            r.cbuf_offset < kComputeImageHandleBase && (r.cbuf_offset - kLowTextureHandleBase) % 8 == 0;
-    if (!bank_ok || (r.cbuf_offset < kTextureHandleBase && !low_table)) return false;
+    // NVN2 compute: the shader's own texture handle table in c0 (Translated::nvn2_c0, at hb: 8 bytes a slot).
+    const uint32_t* nvn2 = s == Stage::Compute && st_.compute ? st_.compute->shader.nvn2_c0 : nullptr;
+    const bool nvn2_table = nvn2 && nvn2[0] && r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= nvn2[4] &&
+                            r.cbuf_offset < nvn2[4] + 8 * nvn2[7] && (r.cbuf_offset - nvn2[4]) % 8 == 0;
+    if (!nvn2_table && (!bank_ok || (r.cbuf_offset < kTextureHandleBase && !low_table))) return false;
     static int logged31 = 0;  // DEPURACIÓN: ranuras altas
-    if (!low_table && (r.cbuf_offset - kTextureHandleBase) / 8 >= 24 && nvn::first_times(logged31, 10))
+    if (!nvn2_table && !low_table && (r.cbuf_offset - kTextureHandleBase) / 8 >= 24 && nvn::first_times(logged31, 10))
         NVN_LOG("textura en c%u[0x%x] (%s), ranura %u: %s\n", r.cbuf_index, r.cbuf_offset, nvnshader::stage_name(s),
                 (r.cbuf_offset - kTextureHandleBase) / 8,
                 st_.bindings[static_cast<int>(s)].textures[std::min<uint32_t>((r.cbuf_offset - kTextureHandleBase) / 8, kMaxTextures - 1)] ? "enlazada" : "vacía");
-    uint32_t index = (r.cbuf_offset - (low_table ? kLowTextureHandleBase : kTextureHandleBase)) / 8;
+    uint32_t index = nvn2_table ? (r.cbuf_offset - nvn2[4]) / 8
+                                : (r.cbuf_offset - (low_table ? kLowTextureHandleBase : kTextureHandleBase)) / 8;
     if (index >= kMaxTextures) return false;
     const StageBindings& b = st_.bindings[static_cast<int>(s)];
     // La tabla de cada sitio (StageBindings::combined_textures); si en la suya no hay nada, la otra, como cuando eran una.
@@ -11896,15 +11918,41 @@ int shader_target(uint32_t texture_type) {
 // c16[0x20]. Bound from that address to the end of the memory pool holding it, at most kPointerStorageMax: the buffer's
 // size isn't anywhere the shader reads. Unbound (256 bytes of zeros) the static meshes' vertex shaders read zero
 // transforms and the whole station came out empty but for the skinned characters. <data>/sin_ssbo_puntero: as before.
-bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range) {
+// NVN2 bindless constant buffers (Resource::is_handle): the word is a handle in the hardware's layout, address >> 4 in
+// bits 0..44 and size >> 4 in 45..63, which RE Engine keeps in its push blocks (banks 24..29, cmd::PushConstants) and its
+// uniform buffers; the buffer is bound from that address for that size. `raw`: the word, when the caller read it (NVN2
+// compute's c0).
+bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range, const uint64_t* raw) {
     static const bool off = NVN_FLAG("sin_ssbo_puntero");
-    const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
-    if (off || r.kind != Resource::StorageBuffer || index < 0 || index >= kMaxUniforms) return false;
-    const BufferRange& u = st_.bindings[stage].uniforms[index];
+    if (off || r.kind != Resource::StorageBuffer) return false;
     uint64_t address = 0;
-    if (!u.address || uint64_t{r.cbuf_offset} + 8 > u.size ||
-        !safe_read(&address, reinterpret_cast<const void*>(u.address + r.cbuf_offset), 8) || !address)
-        return false;
+    if (raw) {
+        address = *raw;
+    } else if (r.cbuf_index >= nvnshader::kNvn2PushBank &&
+               r.cbuf_index < nvnshader::kNvn2PushBank + nvnshader::kNvn2GraphicsPushBlocks && stage != static_cast<int>(Stage::Compute)) {
+        const uint32_t at = (r.cbuf_index - nvnshader::kNvn2PushBank) * nvnshader::kNvn2PushBlock + r.cbuf_offset;
+        if (at + 8 > sizeof st_.push_graphics) return false;
+        memcpy(&address, st_.push_graphics + at, 8);
+    } else {
+        const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
+        if (index < 0 || index >= kMaxUniforms) return false;
+        const BufferRange& u = st_.bindings[stage].uniforms[index];
+        if (!u.address || uint64_t{r.cbuf_offset} + 8 > u.size ||
+            !safe_read(&address, reinterpret_cast<const void*>(u.address + r.cbuf_offset), 8))
+            return false;
+    }
+    uint64_t handle_size = 0;
+    if (r.is_handle) {
+        handle_size = (address >> 45) << 4;
+        address = (address & ((uint64_t{1} << 45) - 1)) << 4;
+        static int logged = 0;
+        if (nvn::first_times(logged, 16) || frame_ == trace_frame_)
+            NVN_LOG("%sconstant buffer bindless %s c%u[0x%x]: %#llx+%llu\n", frame_ == trace_frame_ ? "F " : "",
+                    nvnshader::stage_name(static_cast<Stage>(stage)), r.cbuf_index, r.cbuf_offset,
+                    static_cast<unsigned long long>(address), static_cast<unsigned long long>(handle_size));
+        if (!handle_size) return false;
+    }
+    if (!address) return false;
     uint64_t extent = 0;
     if (auto it = pointer_extents_.upper_bound(address); it != pointer_extents_.begin()) {
         --it;
@@ -11933,12 +11981,68 @@ bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range)
         extent = std::min<uint64_t>(extent, end - address);
     range.address = address;
     range.size = std::min<uint64_t>(extent, kPointerStorageMax);
+    if (handle_size) range.size = std::min<uint64_t>(extent, handle_size);
     static int logged = 0;
     if (nvn::first_times(logged, 12) || frame_ == trace_frame_)
         NVN_LOG("%sSSBO por puntero %s c%u[0x%x]: %#llx+%llu\n", frame_ == trace_frame_ ? "F " : "",
                 nvnshader::stage_name(static_cast<Stage>(stage)), r.cbuf_index, r.cbuf_offset,
                 static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size));
     return true;
+}
+
+bool Executor::nvn2_compute_storage(const ProgramStage& cs, const Resource& r, BufferRange& range) {
+    const uint32_t* l = cs.shader.nvn2_c0;
+    if (!l[0] || r.kind != Resource::StorageBuffer || r.cbuf_index != kComputeDriverBank) return false;
+    const uint32_t pb = l[1], ub = l[2], sbase = l[3], hb = l[4];
+    const uint32_t off = r.cbuf_offset;
+    const StageBindings& b = st_.bindings[static_cast<int>(Stage::Compute)];
+    if (off >= sbase && off < hb && (off - sbase) % 16 == 0) {
+        const uint32_t k = (off - sbase) / 16;
+        range = k < static_cast<uint32_t>(kMaxStorage) ? b.storage[k] : BufferRange{};
+        return true;
+    }
+    if (off >= ub && off < sbase && (off - ub) % 16 == 0) {  // a uniform slot read as memory
+        const uint32_t j = (off - ub) / 16;
+        range = j < static_cast<uint32_t>(kMaxUniforms) ? b.uniforms[j] : BufferRange{};
+        return true;
+    }
+    uint64_t word = 0;
+    if (off >= 0x10 && off + 8 <= pb) memcpy(&word, st_.push_compute + (off - 0x10), 8);
+    else if (off >= pb && off + 8 <= ub && nvnshader::kNvn2PushBlock + (off - pb) + 8 <= sizeof st_.push_compute)
+        memcpy(&word, st_.push_compute + nvnshader::kNvn2PushBlock + (off - pb), 8);
+    else return false;
+    range = {};
+    if (word) pointer_storage(static_cast<int>(Stage::Compute), r, range, &word);
+    return true;
+}
+
+void Executor::fill_nvn2_compute_c0(const ProgramStage& cs, uint8_t* driver, size_t size) {
+    const uint32_t* l = cs.shader.nvn2_c0;
+    if (!l[0]) return;
+    const uint32_t pb = l[1], ub = l[2], sbase = l[3], hb = l[4], ubos = l[5], ssbos = l[6], textures = l[7];
+    const StageBindings& b = st_.bindings[static_cast<int>(Stage::Compute)];
+    const auto put = [&](uint32_t at, const void* data, size_t n) {
+        if (at < size && n <= size - at) memcpy(driver + at, data, n);
+    };
+    put(0x10, st_.push_compute, std::min<size_t>(pb - 0x10, nvnshader::kNvn2PushBlock));
+    put(pb, st_.push_compute + nvnshader::kNvn2PushBlock, std::min<size_t>(ub - pb, nvnshader::kNvn2PushBlock));
+    for (uint32_t j = 0; j < ubos && j < static_cast<uint32_t>(kMaxUniforms); j++) {
+        // The handle in the hardware's layout (address >> 4, size >> 4 from bit 45), then the size.
+        const BufferRange& u = b.uniforms[j];
+        const uint64_t handle = u.address ? ((u.address >> 4) & ((uint64_t{1} << 45) - 1)) |
+                                                (std::min<uint64_t>(u.size, (uint64_t{1} << 23) - 16) >> 4) << 45
+                                          : 0;
+        const uint64_t usize = u.address ? u.size : 0;
+        put(ub + 16 * j, &handle, 8);
+        put(ub + 16 * j + 8, &usize, 8);
+    }
+    for (uint32_t k = 0; k < ssbos && k < static_cast<uint32_t>(kMaxStorage); k++) {
+        const uint32_t ssize = static_cast<uint32_t>(b.storage[k].size), zero = 0;
+        put(sbase + 16 * k, &b.storage[k].address, 8);
+        put(sbase + 16 * k + 8, &ssize, 4);
+        put(sbase + 16 * k + 12, &zero, 4);
+    }
+    for (uint32_t k = 0; k < textures && k < static_cast<uint32_t>(kMaxTextures); k++) put(hb + 8 * k, &b.textures[k], 8);
 }
 
 bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp) {
@@ -11958,6 +12062,11 @@ bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, T
     }
     if (tex && !same_family(*tex, r.texture_type)) tex = nullptr;
     if (st_.sampler_pool && sampler_id < st_.sampler_pool->samplers.size()) smp = st_.sampler_pool->samplers[sampler_id];
+    // The sampler each texture was last seen with: the texture pool array's choice (pool_sampler).
+    if (tex && r.cbuf_index != nvnshader::kTexturePoolBank) {
+        if (pool_samplers_.size() <= texture_id) pool_samplers_.resize(std::min<size_t>(texture_id + 1024, 1u << 20), 0);
+        if (texture_id < pool_samplers_.size()) pool_samplers_[texture_id] = static_cast<uint16_t>(sampler_id + 1);
+    }
     if (tex && (r.handle_or >> 20)) log_sampler_once(sampler_id, smp, "fijo del shader (bindless)");
     return tex != nullptr;
 }
@@ -12123,13 +12232,35 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
             firsts.push_back(infos.size());
             uint32_t found = 0;
             std::string shown;  // DEPURACIÓN (traza): los primeros elementos resueltos
+            const bool pool = r.cbuf_index == nvnshader::kTexturePoolBank;
+            const size_t pool_textures = pool && st_.texture_pool ? st_.texture_pool->textures.size() : 0;
+            if (pool) {
+                static int logged = 0;  // whether the array covers the IDs the game uses
+                size_t highest = 0;
+                for (size_t id = 0; id < pool_textures; id++)
+                    if (st_.texture_pool->textures[id].texture) highest = id + 1;
+                if (nvn::first_times(logged, 6) || (highest > r.count && nvn::first_times(logged, 12)))
+                    NVN_LOG("texture pool as an array (%s, type %u): %u descriptors, %zu slots in the pool, highest used ID %zu%s\n",
+                            nvnshader::stage_name(static_cast<Stage>(s)), r.texture_type, r.count, pool_textures,
+                            highest ? highest - 1 : 0, highest > r.count ? " (past the array: those read its last element)" : "");
+            }
             for (uint32_t k = 0; k < r.count; k++) {
                 Texture* t = nullptr;
                 TextureViewDesc v{};
                 Sampler* smp = nullptr;
                 const uint64_t off = uint64_t{r.cbuf_offset} + (uint64_t{k} << r.size_shift);
                 uint32_t word = 0xFFFFFFFFu;
-                if (u.address && off + 4 <= u.size) memcpy(&word, reinterpret_cast<const void*>(u.address + off), 4);
+                if (pool) {
+                    // Texture ID k with the sampler it was last bound with; an empty slot keeps the dummy.
+                    if (k < pool_textures && st_.texture_pool->textures[k].texture) {
+                        // The shader's fixed sampler (handle_or) when it has one, else the one the texture was seen with.
+                        const uint32_t smp_id = (r.handle_or >> 20) ? 0u
+                                                : k < pool_samplers_.size() && pool_samplers_[k] ? pool_samplers_[k] - 1u : 0u;
+                        word = k | smp_id << 20;
+                    }
+                } else if (u.address && off + 4 <= u.size) {
+                    memcpy(&word, reinterpret_cast<const void*>(u.address + off), 4);
+                }
                 if (bindless_ && resolve_handle(word, r, t, v, smp)) {
                     alias_to_target(t, v);
                     prepare_sampled(*t);
@@ -13322,7 +13453,8 @@ VkDescriptorSet Executor::descriptor_set(VkDescriptorSetLayout layout) {
                                             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
+                                            // The texture pool arrays of NVN2 shaders (kTexturePoolBank): 4096 each.
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536},
                                             {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024},
@@ -14925,6 +15057,12 @@ void Executor::draw(const cmd::Draw& in) {
                 if (index >= 0 && index < kMaxUniforms) range = st_.bindings[s].uniforms[index];
                 if (r.cbuf_index == kShaderConstantsBank)
                     range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
+                if (r.cbuf_index >= nvnshader::kNvn2PushBank &&
+                    r.cbuf_index < nvnshader::kNvn2PushBank + nvnshader::kNvn2GraphicsPushBlocks) {
+                    // NVN2 push constants: c[24] the shared block, c[25 + stage] the stage's own (cmd::PushConstants).
+                    src = st_.push_graphics + (r.cbuf_index - nvnshader::kNvn2PushBank) * nvnshader::kNvn2PushBlock;
+                    range.size = nvnshader::kNvn2PushBlock;
+                }
                 if (r.cbuf_index == kTextureHandleBank) {
                     // c2 leído como datos: algunos shaders comprueban o combinan los handles (textura en
                     // 0x168 + 8·i, sampler separado en 0x568 + 8·i, y los combinan con OR). Con ceros
@@ -14977,7 +15115,7 @@ void Executor::draw(const cmd::Draw& in) {
             // el Adreno devuelve otros bytes del buffer. Se sube con ceros detrás (el VS de la G-buffer de los personajes de
             // Xenoblade lee c3 hasta 368 con 256 enlazados: con basura ahí sus vértices salían fuera y no se veían).
             VkDeviceSize zero_pad = 0;
-            if (r.kind == Resource::UniformBuffer && r.cbuf_index < 18) {  // solo lo que lee el shader
+            if (r.kind == Resource::UniformBuffer && r.cbuf_index < std::size(st_.stages[s]->shader.constant_buffer_used)) {  // solo lo que lee el shader
                 uint32_t used = st_.stages[s]->shader.constant_buffer_used[r.cbuf_index];
                 if (used) {
                     const VkDeviceSize want = std::min<VkDeviceSize>((used + 15) & ~15u, 65536);
@@ -16833,7 +16971,9 @@ void Executor::prepare_dispatch_overlays() {
         }
         if (r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
-        if (r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= kComputeStorageBase) {
+        if (nvn2_compute_storage(*st_.compute, r, range)) {
+            // NVN2's own c0 layout
+        } else if (r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= kComputeStorageBase) {
             const uint32_t index = (r.cbuf_offset - kComputeStorageBase) / 16;
             if (index >= static_cast<uint32_t>(kMaxStorage)) continue;
             range = sb.storage[index];
@@ -17473,6 +17613,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         memcpy(driver + kComputeStorageBase + 16 * k, &sb.storage[k].address, 8);
         memcpy(driver + kComputeStorageBase + 16 * k + 8, &size, 4);
     }
+    fill_nvn2_compute_c0(*cs, driver, sizeof driver);  // NVN2: the shader's own layout over those tables
 
     struct Writeback {
         uint8_t* staging;
@@ -17506,6 +17647,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                 int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
                 if (index >= 0 && index < kMaxUniforms) range = sb.uniforms[index];
             }
+        } else if (nvn2_compute_storage(*cs, r, range)) {
+            if (range.address && !r.is_written) note_read(5, range.address, range.size);
         } else if (r.cbuf_index == kComputeDriverBank && ube && r.cbuf_offset >= kComputeUbeBase &&
                    r.cbuf_offset < kComputeUbeBase + 16 * kComputeUbeCount) {
             const uint32_t index = kComputeUbeFirst + (r.cbuf_offset - kComputeUbeBase) / 16;

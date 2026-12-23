@@ -297,6 +297,15 @@ struct UpdateBuffer {
     uint32_t size;
     const void* data;
 };
+// NVN2 push constants (nvnCommandBufferPushGraphicsConstants / PushComputeConstants): `size` bytes at `offset` of the
+// stage set's push blocks (0x100 bytes a block: graphics 0 shared and 1 + stage index each stage's own, compute two).
+// The bytes live in the list's inline data.
+struct PushConstants {
+    bool compute;
+    uint16_t offset;
+    uint16_t size;
+    const void* data;
+};
 struct PrimitiveRestart {
     bool enable;
     uint32_t index;
@@ -321,7 +330,7 @@ using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearD
                              cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::BindImage, cmd::ClearTexture,
                              cmd::UpdateBuffer, cmd::PrimitiveRestart, cmd::CopyTextureToBuffer, cmd::Downsample,
                              cmd::Event, cmd::SampleMask, cmd::FenceSync, cmd::TransformFeedback, cmd::AlphaRef,
-                             cmd::PolygonOffset>;
+                             cmd::PolygonOffset, cmd::PushConstants>;
 
 // Las listas se reciclan (cmdbuf.cpp) y vaciarlas no recorre sus ~35k comandos: que siga siendo así.
 static_assert(std::is_trivially_destructible_v<Command> && std::is_trivially_copyable_v<Command>);

@@ -30,6 +30,9 @@ struct Resource {
     // input_attachment_handles. Su descriptor es VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT. Va en la caché de SPIR-V (en la
     // misma palabra que is_integer).
     int8_t input_attachment = -1;
+    // Storage buffer whose word is a bindless constant buffer handle (address >> 4 in bits 0..44, size >> 4 in 45..63),
+    // not a raw pointer (Eden's StorageBufferDescriptor::is_handle). Va en la caché de SPIR-V (bit 16 de la palabra 17).
+    bool is_handle = false;
     // Texturas con handle partido (textura | sampler leídos de dos sitios y combinados con OR).
     bool has_secondary = false;
     uint32_t secondary_cbuf_index = 0, secondary_cbuf_offset = 0;
@@ -48,6 +51,9 @@ struct Resource {
 };
 
 constexpr uint32_t kBindlessSet = 1;
+// The texture pool as a descriptor array (Options::texture_pool_handles): its resources' cbuf_index (Eden's
+// TEXTURE_POOL_CBUF_INDEX). Element k is the texture with ID k, with the sampler the executor last saw it bound with.
+constexpr uint32_t kTexturePoolBank = 0x7d;
 constexpr uint32_t kBindlessPerStage = 16;  // bindings del set 1 por etapa: etapa · 16 + j
 
 // Transform feedback emulado (el Adreno no tiene VK_EXT_transform_feedback). Un vertex shader de captura (escribe
@@ -70,7 +76,10 @@ struct Translated {
     std::vector<uint32_t> spirv;
     std::vector<Resource> resources;
     uint32_t constant_buffer_mask = 0;
-    uint32_t constant_buffer_used[18] = {};  // bytes leídos de cada banco (0 si no se usa)
+    uint32_t constant_buffer_used[32] = {};  // bytes leídos de cada banco (0 si no se usa); 24..29: push constants de NVN2
+    // NVN2 compute: c0 is laid out per shader (Nvn2ComputeC0): {1, pb, ub, sb, hb, uniform entries, storage entries,
+    // texture handles}; zero when not an NVN2 compute shader. The executor fills its c0 so. Va en la caché de SPIR-V.
+    uint32_t nvn2_c0[8] = {};
     uint64_t input_generics = 0;   // atributos genéricos que lee (vertex: entradas)
     uint64_t output_generics = 0;  // atributos genéricos que escribe (para la etapa siguiente)
     uint32_t color_outputs = 0;    // fragment: salidas de color escritas (bit por RT)
@@ -129,6 +138,10 @@ struct Options {
     // antes. nonuniform_indexing: el dispositivo tiene shaderSampledImageArrayNonUniformIndexing (cada píxel lee su
     // decal o su sonda: el índice no es uniforme en el draw).
     bool bindless_arrays = true;
+    // NVN2: texture handles the shader loads from memory sample the texture pool through an array of this many descriptors
+    // (Eden's HostTranslateInfo::texture_pool_handles; the resource has cbuf_index kTexturePoolBank and the element is the
+    // texture ID). 0: such shaders aren't translated, as before.
+    uint32_t texture_pool_handles = 4096;
     bool nonuniform_indexing = false;
     uint32_t shared_memory = 0, local_memory = 0;
     // Geometry: genéricos que escribe la etapa anterior (solo esos se declaran como entrada: el Adreno
@@ -291,6 +304,19 @@ inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* c
 }
 // NVN2 compute: address and size of uniform buffer i (from 5 on; 0..4 are the banks c3..c7) at c0[this + 16·i].
 constexpr uint32_t kNvn2ComputeUniformTable = 0x10;
+// NVN2 compute's driver constants in c0, laid out per shader from its control section (as PRAGMATA's in Asterwake,
+// dmsh_build.py / InstEmitAmpere.cs AMapC0): push block 0 at 0x10 (+0xa9: its words), push block 1 after it (+0xaa),
+// then the uniform entries (+0xb1 of them, 16 bytes each: the bindless constant buffer handle of uniform slot j, the
+// hardware's layout), the storage entries (+0xb2: address and size), the texture handles (+0xb3, 8 bytes each).
+struct Nvn2ComputeC0 {
+    bool valid = false;
+    uint32_t pb = 0x10, ub = 0x10, sb = 0x10, hb = 0x10;
+    uint32_t ubos = 0, ssbos = 0, textures = 0;
+};
+Nvn2ComputeC0 nvn2_compute_c0(const uint8_t* control);
+// NVN2 push constants: the graphics blocks (0 shared, 1 + stage index each stage's own) are banks 24 + block; compute's
+// two blocks sit in c0 (Nvn2ComputeC0). 0x100 bytes a block.
+constexpr uint32_t kNvn2PushBank = 24, kNvn2PushBlock = 0x100, kNvn2GraphicsPushBlocks = 6;
 bool is_nvn2_control(const void* control);
 
 // Banco ficticio de las texturas que añade logic_or_targets (los de Maxwell van de 0 a 17).

@@ -111,7 +111,8 @@ void serialize(const nvnshader::Translated& t, std::vector<uint8_t>& out) {
                                             r.secondary_shift_left, r.count, r.size_shift, r.handle_and_mask, r.handle_or,
                                             r.set,
                                             // is_integer (bit 0) e input_attachment + 1 (bits 8-15; 0: ninguno)
-                                            uint32_t{r.is_integer} | (static_cast<uint32_t>(r.input_attachment + 1) & 0xff) << 8};
+                                            uint32_t{r.is_integer} | (static_cast<uint32_t>(r.input_attachment + 1) & 0xff) << 8 |
+                                                uint32_t{r.is_handle} << 16};
         o.put(w, sizeof w);
     }
     o.u32(t.constant_buffer_mask);
@@ -125,6 +126,7 @@ void serialize(const nvnshader::Translated& t, std::vector<uint8_t>& out) {
     o.u32(static_cast<uint32_t>(t.conditional_barriers));
     o.u32(static_cast<uint32_t>(t.layer_gs.size()));
     o.put(t.layer_gs.data(), t.layer_gs.size() * sizeof(uint32_t));
+    o.put(t.nvn2_c0, sizeof t.nvn2_c0);
 }
 
 bool deserialize(const uint8_t* data, size_t size, nvnshader::Translated& t) {
@@ -150,7 +152,8 @@ bool deserialize(const uint8_t* data, size_t size, nvnshader::Translated& t) {
         r.secondary_cbuf_index = w[8], r.secondary_cbuf_offset = w[9], r.shift_left = w[10], r.secondary_shift_left = w[11];
         r.count = w[12], r.size_shift = w[13], r.handle_and_mask = w[14], r.handle_or = w[15], r.set = w[16];
         r.is_integer = (w[17] & 1) != 0;
-        r.input_attachment = static_cast<int8_t>(static_cast<int>((w[17] >> 8) & 0xff) - 1);  // antes la palabra de reserva (0): las de un traductor anterior no se leen (huella)
+        r.input_attachment = static_cast<int8_t>(static_cast<int>((w[17] >> 8) & 0xff) - 1);
+        r.is_handle = (w[17] >> 16) & 1;  // antes la palabra de reserva (0): las de un traductor anterior no se leen (huella)
     }
     t.constant_buffer_mask = in.u32();
     in.get(t.constant_buffer_used, sizeof t.constant_buffer_used);
@@ -167,6 +170,7 @@ bool deserialize(const uint8_t* data, size_t size, nvnshader::Translated& t) {
     if (!in.ok || layer_words > in.n / 4) return false;
     t.layer_gs.resize(layer_words);
     in.get(t.layer_gs.data(), layer_words * sizeof(uint32_t));
+    in.get(t.nvn2_c0, sizeof t.nvn2_c0);
     // SPIR-V de verdad (número mágico) y nada sobrante.
     return in.ok && in.n == 0 && t.spirv.size() >= 5 && t.spirv[0] == 0x07230203;
 }
