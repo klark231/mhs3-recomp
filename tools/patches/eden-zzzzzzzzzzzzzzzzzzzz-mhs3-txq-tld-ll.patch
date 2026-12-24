@@ -1,7 +1,81 @@
 diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
---- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:33:16.410080763 +0800
-+++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:33:16.423691534 +0800
-@@ -2350,16 +2350,22 @@
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:58:49.329081181 +0800
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:58:49.343999179 +0800
+@@ -106,7 +106,7 @@
+     };
+     for (const auto& instruction : code) {
+         const u32 op = instruction.Bits(0, 12);
+-        const bool uniform_destination = op == 0x291 || op == 0x2be || op == 0x2bf || op == 0x896 || op == 0x883 || op == 0x2a4 || op == 0x8a4 || op == 0x8a5 || op == 0x290 || op == 0x890 ||
++        const bool uniform_destination = op == 0x291 || op == 0x2be || op == 0x2bf || op == 0x896 || op == 0x883 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x8a5 || op == 0x290 || op == 0x890 ||
+             op == 0x891 || op == 0x892 || op == 0x899 || op == 0x882 || op == 0xc82 || op == 0x2bd || op == 0x3c4 ||
+             op == 0x3c2 || op == 0x886 || op == 0xab9 || op == 0xabb || op == 0x9c3 || op == 0x287 || op == 0x887 ||
+             op == 0x292 || op == 0x299;
+@@ -115,7 +115,7 @@
+         case 0x291: case 0x2a4: case 0x290: case 0x292: case 0x299:
+             uses_extended_uniform_bank |= extended_uniform(instruction.Bits(32, 8));
+             [[fallthrough]];
+-        case 0x8a4: case 0x8a5: case 0x890: case 0x891: case 0x892: case 0x899:
++        case 0x8a4: case 0x4a4: case 0x8a5: case 0x890: case 0x891: case 0x892: case 0x899:
+             uses_extended_uniform_bank |= extended_uniform(instruction.Bits(24, 8)) || extended_uniform(instruction.Bits(64, 8));
+             break;
+         case 0x2be: case 0x2bf:
+@@ -174,7 +174,7 @@
+                 uses_extended_uniform_bank |= extended_uniform(handle + 1);
+             }
+         }
+-        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x2bf || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x8a5 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
++        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x2bf || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x8a5 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
+                              op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || (op == 0x81c && instruction.Bits(67, 1));
+     }
+     const bool uses_async_copy = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
+@@ -311,7 +311,9 @@
+         // result and addend pairs adjacent in the register bank.
+         if (opcode == 0x8a5 && (insn.Bits(16, 8) % 16 == 15 || (insn.Bits(64, 8) != 63 && insn.Bits(64, 8) % 16 == 15)))
+             return fail(index, "native uniform wide multiply register pair");
+-        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x8a5 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
++        // UIMAD URd, URa, URb, imm32 (0x4a4: the immediate as the addend; MH Stories 3: a compute on the way into the world),
++        // as 0x424 with URb at bits 64..71.
++        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x4a4 || opcode == 0x8a5 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
+             const u32 dst = uniform_register(insn.Bits(16, 8));
+             const u32 a = uniform_register(insn.Bits(24, 8));
+             const u32 c = uniform_register(insn.Bits(64, 8));
+@@ -323,7 +325,7 @@
+                 if (b == ~0U) return fail(index, "native uniform arithmetic second register");
+                 insn.words[1] = (insn.words[1] & ~0xffU) | b;
+             }
+-            opcode = opcode == 0x291 ? 0x211 : opcode == 0x2a4 ? 0x224 : opcode == 0x2a5 ? 0x225 : opcode == 0x8a4 ? 0x824 : opcode == 0x8a5 ? 0x825 : opcode == 0x891 ? 0x811 : opcode == 0x892 ? 0x812 : opcode == 0x890 ? 0x810 : opcode == 0x292 ? 0x212 : 0x210;
++            opcode = opcode == 0x291 ? 0x211 : opcode == 0x2a4 ? 0x224 : opcode == 0x2a5 ? 0x225 : opcode == 0x8a4 ? 0x824 : opcode == 0x4a4 ? 0x424 : opcode == 0x8a5 ? 0x825 : opcode == 0x891 ? 0x811 : opcode == 0x892 ? 0x812 : opcode == 0x890 ? 0x810 : opcode == 0x292 ? 0x212 : 0x210;
+         }
+         const bool uniform_predicate_bank = original_opcode == 0x290 || original_opcode == 0x890 || original_opcode == 0x892;
+         if (uniform_predicate_bank) {
+@@ -342,7 +344,7 @@
+             }
+         }
+         const bool uniform_predication = !uniform_predicate_bank && (opcode == 0x899 || opcode == 0xabb || opcode == 0xab9 || opcode == 0xc82 || opcode == 0x882 ||
+-            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x8a5 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
++            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x4a4 || original_opcode == 0x8a5 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
+         const u32 native_predicate = insn.Bits(12, 4);
+         const bool guarded_uniform = uniform_predication && native_predicate != 7;
+         if (guarded_uniform && (native_predicate & 7) == 7)
+@@ -1801,14 +1803,14 @@
+                 (u64{1} << 48) | (u64{type} << 49) | (u64{operation} << 52));
+             break;
+         }
+-        case 0xb97: { // SULD.P.2D/2D_ARRAY.IGN, direct descriptor and R, RG, or RGBA channels.
++        case 0xb97: { // SULD.P.2D/2D_ARRAY/3D.IGN, direct descriptor and R, RG, or RGBA channels (3D: MH Stories 3).
+             const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
+             const u32 coordinate = insn.Bits(24, 8);
+             const u32 mask = insn.Bits(72, 4);
+             const u32 dimension = insn.Bits(61, 3); // Maxwell's codes: 3 = 2D, 4 = 2D_ARRAY
+             if ((insn.words[2] & ~0xf00U) != 0x001e0000 || (mask != 1 && mask != 3 && mask != 15) ||
+-                (dimension != 3 && dimension != 4) || binding >= 18 || offset > 0x1fff ||
+-                insn.Bits(59, 2) || dest == 255 || coordinate > (dimension == 4 ? 252U : 253U) ||
++                (dimension != 3 && dimension != 4 && dimension != 5) || binding >= 18 || offset > 0x1fff ||
++                insn.Bits(59, 2) || dest == 255 || coordinate > (dimension >= 4 ? 252U : 253U) ||
+                 (mask == 3 && ((dest & 1) || dest > 254)) ||
+                 (mask == 15 && ((dest & 3) || dest > 252)))
+                 return fail(index, "native formatted surface load mode");
+@@ -2350,16 +2352,22 @@
          }
          case 0xb6f: { // TXQ dimensions or mip count; results are packed by mask like Maxwell TXQ.
              const u32 mask = insn.Bits(72, 4);
@@ -27,7 +101,7 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
                   (u64{1} << 22) | (u64{mask} << 31) | (u64{insn.Bits(40, 14)} << 36) |
                   (u64{insn.Bits(90, 1)} << 49));
              break;
-@@ -2505,6 +2511,31 @@
+@@ -2505,6 +2513,31 @@
                  for (u32 k = 0; k < static_cast<u32>(std::popcount(mask)); ++k) copy(static_cast<u32>(dest) + k, 248 + k);
                  break;
              }
