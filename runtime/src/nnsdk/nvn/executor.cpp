@@ -12741,7 +12741,37 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
     // through handles in uniform buffer 13, c16 in graphics and c0[0xe0] in compute; see IndirectConstantBank). The word
     // is what nvnDeviceGetImageHandle returned: the image id.
     uint32_t game_id = ~0u;
-    if (r.cbuf_index >= kUniformBankBase && r.cbuf_index < kUniformBankBase + static_cast<uint32_t>(kMaxUniforms)) {
+    // The handle in an NVN2 push-constant block (RE Engine: an SPD downsample compute, 14f10e5a2095db3d, passes its
+    // log-luma output image at push block 1 + 0x10; graphics stages' blocks are c24..c29). Taken by order instead, the
+    // image was another bound one or the 1x1 dummy, written at every texel: the GPU lost on Qualcomm's driver. Found by
+    // nxnative (seedds), "Images with their handle in NVN2 push constants". <data>/sin_imagen_push: by order, as before.
+    static const bool push_off = NVN_FLAG("sin_imagen_push");
+    const uint8_t* push_at = nullptr;
+    if (!push_off) {
+        const uint32_t off = r.cbuf_offset;
+        if (s == Stage::Compute && r.cbuf_index == kComputeDriverBank && ps.shader.nvn2_c0[0]) {
+            const uint32_t pb = ps.shader.nvn2_c0[1], ub = ps.shader.nvn2_c0[2];
+            if (off >= 0x10 && off + 4 <= pb && off - 0x10 + 4 <= nvnshader::kNvn2PushBlock)
+                push_at = st_.push_compute + (off - 0x10);
+            else if (off >= pb && off + 4 <= ub && off - pb + 4 <= nvnshader::kNvn2PushBlock)
+                push_at = st_.push_compute + nvnshader::kNvn2PushBlock + (off - pb);
+        } else if (s != Stage::Compute && r.cbuf_index >= nvnshader::kNvn2PushBank &&
+                   r.cbuf_index < nvnshader::kNvn2PushBank + nvnshader::kNvn2GraphicsPushBlocks &&
+                   off + 4 <= nvnshader::kNvn2PushBlock) {
+            push_at = st_.push_graphics + (r.cbuf_index - nvnshader::kNvn2PushBank) * nvnshader::kNvn2PushBlock + off;
+        }
+    }
+    if (push_at) {
+        uint32_t word = 0;
+        memcpy(&word, push_at, 4);
+        if (word && word != ~0u) game_id = word & 0xFFFFF;
+        static int logged = 0;
+        if (nvn::first_times(logged, 16) || frame_ == trace_frame_)
+            NVN_LOG("%simagen %s con handle en las push constants c%u[0x%x] (%s): %s%u\n", frame_ == trace_frame_ ? "F " : "",
+                    nvnshader::stage_name(s), r.cbuf_index, r.cbuf_offset, r.is_written ? "escrita" : "leída",
+                    game_id == ~0u ? "sin handle " : "id ", game_id == ~0u ? 0u : game_id);
+        if (game_id == ~0u) return false;
+    } else if (r.cbuf_index >= kUniformBankBase && r.cbuf_index < kUniformBankBase + static_cast<uint32_t>(kMaxUniforms)) {
         const BufferRange& u = b.uniforms[r.cbuf_index - kUniformBankBase];
         uint32_t word = 0;
         if (u.address && uint64_t{r.cbuf_offset} + 4 <= u.size &&
