@@ -14524,6 +14524,24 @@ void Executor::draw(const cmd::Draw& in) {
         if (fs && skip && *skip) {
             snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(fs->print));
             if (strstr(skip, hex)) {
+                // DEBUG (trace): what the skipped draw would have bound: each texture's slot, the type the shader
+                // declares (Shader::TextureType: 0 1D, 1 1D array, 2 2D, 3 2D array, 4 3D, 5 cube...) and integer or not,
+                // next to what the handle gives (target 0 1D, 1 2D, 2 3D...). MH Stories 3: the lighting pass
+                // e3a79e37705e2fb5 / eecdb3e35bb13a3a loses the GPU on Qualcomm's driver and only runs when skipped.
+                if (frame_ == trace_frame_) {
+                    for (const Resource& r : fs->shader.resources) {
+                        if (r.kind != Resource::Texture && r.kind != Resource::Image) continue;
+                        Texture* t = nullptr;
+                        TextureViewDesc v{};
+                        Sampler* smp = nullptr;
+                        if (r.kind == Resource::Texture && !r.set) resolve_texture(Stage::Fragment, r, t, v, smp);
+                        NVN_LOG("F   saltado %s: %s c%u[0x%x]%s tipo %u -> %s %dx%dx%d target %d formato 0x%x serial %llu\n", hex,
+                                r.kind == Resource::Image ? "imagen" : "textura", r.cbuf_index, r.cbuf_offset,
+                                r.is_integer ? " entera" : "", static_cast<unsigned>(r.texture_type), t ? "textura" : "nada",
+                                t ? t->desc.width : 0, t ? t->desc.height : 0, t ? t->desc.depth : 0, t ? t->desc.target : -1,
+                                t ? t->desc.format : 0, static_cast<unsigned long long>(t ? t->serial : 0));
+                    }
+                }
                 note_skip(__LINE__);
                 return;
             }
