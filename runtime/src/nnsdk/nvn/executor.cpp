@@ -4468,7 +4468,18 @@ bool Executor::init() {
 void Executor::wait_slot(InFlight& f) {
     if (!f.pending) return;
     auto t0 = std::chrono::steady_clock::now();
-    if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) crumb_report();
+    // With breadcrumbs, waited in 10 s steps: a GPU that hangs without the driver ever reporting the device lost (Qualcomm's
+    // stock driver, MH Stories 3 entering the world with migas on: the log just stopped) still gets its breadcrumbs.
+    if (crumbs_on_) {
+        VkResult r;
+        while ((r = vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, 10'000'000'000ull)) == VK_TIMEOUT) {
+            NVN_LOG("migas: el envío %llu lleva más de 10 s en la GPU\n", static_cast<unsigned long long>(f.submit));
+            crumb_report();
+        }
+        if (r == VK_ERROR_DEVICE_LOST) crumb_report();
+    } else if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
+        crumb_report();
+    }
     const auto waited_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     prof_gpu_wait_us_ += waited_ns / 1000;
     g_drop_stats.wait_ns.fetch_add(static_cast<uint64_t>(waited_ns), std::memory_order_relaxed);
@@ -5458,7 +5469,7 @@ void Executor::crumb_report() {
     if (!crumbs_on_ || crumbs_reported_) return;
     crumbs_reported_ = true;
     const uint32_t started = crumb_map_[0], ended = crumb_map_[1];
-    NVN_LOG("migas: GPU perdida; la última que empezó es la %u y la última que acabó la %u (grabadas %u)\n", started,
+    NVN_LOG("migas: GPU perdida o colgada; la última que empezó es la %u y la última que acabó la %u (grabadas %u)\n", started,
             ended, crumb_id_);
     const uint32_t first = ended > 4 ? ended - 4 : 1, last = std::min(crumb_id_, started + 3);
     for (uint32_t id = first; id <= last && crumb_id_ - id < kCrumbs; id++) {
