@@ -325,6 +325,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
+    if (o.broken_mask_extract) h.u32(0x6d61736bu);  // only when on: other drivers keep their cache
     h.u32(o.shared_to_local);
     if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
     h.u32(o.uniform_barriers);
@@ -489,6 +490,18 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // Como Eden con el driver propietario de Qualcomm (vendorID 0x5143): shuffle con índice dinámico emulado.
         // <datos>/sin_shuffle_qualcomm al traducir (al arrancar): el OpGroupNonUniformShuffle de siempre.
         options.broken_subgroup_shuffle = c->props.vendorID == 0x5143 && !NVN_FLAG("sin_shuffle_qualcomm");
+        // 0.26z29: Qualcomm's own driver (not Turnip, which has the same vendor ID) refuses a dynamic index into a
+        // subgroup mask or ballot vector (nvnshader::Options::broken_mask_extract). <data>/sin_extract_qualcomm at
+        // translation: the plain OpVectorExtractDynamic.
+        static const bool qualcomm_driver = [c] {
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &driver;
+            if (vkGetPhysicalDeviceProperties2) vkGetPhysicalDeviceProperties2(c->gpu, &p2);
+            // Without the query (Vulkan 1.0 drivers), by vendor: Turnip always answers it.
+            return driver.driverID ? driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY : c->props.vendorID == 0x5143;
+        }();
+        options.broken_mask_extract = qualcomm_driver && !NVN_FLAG("sin_extract_qualcomm");
         // <datos>/sin_return_qualcomm al traducir (al arrancar): el OpUnreachable de siempre.
         // En las Mali (vendorID 0x13B5: el driver de ARM y PanVK) también, como en MH Rise: nunca se ejecuta, y sus
         // compiladores son los que menos se han probado. <datos>/no_return_mali: el OpUnreachable de siempre en ellas.

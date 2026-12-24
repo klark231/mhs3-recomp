@@ -177,6 +177,12 @@ struct Options {
     // skinning de la cara del cazador (793657b4) tomaba el caso que pone los pesos a cero (1/0 → NaN, la cabeza no se
     // ve). Se emite OpReturn: nunca se ejecuta y no le da al compilador nada que suponer.
     bool broken_unreachable = false;
+    // 0.26z29: OpVectorExtractDynamic on a subgroup mask or ballot (uvec4) indexed by gl_SubgroupInvocationID / 32 is
+    // refused by Qualcomm's proprietary compiler (vkCreateComputePipelines: VK_ERROR_UNKNOWN). Eden's
+    // has_broken_spirv_subgroup_mask_vector_extract_dynamic picks the word with four selects instead. Found with
+    // tools/vkcheck on an Adreno 730 (driver 512.615): 22 of MH Stories 3's 117 compute shaders were refused, and the
+    // smallest one compiled as soon as that index was a constant; nothing else it was tried with changed anything.
+    bool broken_mask_extract = false;
     // 0.26z24: the device has shaderInt64. A shader whose global memory accesses can't be tied to a storage buffer
     // ("Storage buffer failed to track") is then translated again with 64-bit integers, so those accesses go through
     // Eden's search of the bound storage buffers instead of reading 0 and dropping writes (MH Stories 3: loops on those
