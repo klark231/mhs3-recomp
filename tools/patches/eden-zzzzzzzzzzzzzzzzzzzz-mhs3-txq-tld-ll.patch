@@ -1,12 +1,30 @@
+diff -ruN a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp	2026-12-24 17:57:12.614473019 +0800
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp	2026-12-24 17:57:12.649216701 +0800
+@@ -966,6 +966,14 @@
+                 continue;
+             }
+             const auto& ssbo{info.storage_buffers_descriptors[index]};
++            // A buffer whose address word sits in a bank not declared with the views read here (MH Stories 3: an NVN2
++            // pixel shader, 7d673e90acfb64c2) or with no buffer variable of this element type: not a candidate. Sirit
++            // aborted on the undefined id.
++            if (ssbo.cbuf_index >= cbufs.size() || !Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2) ||
++                !Sirit::ValidId(cbufs[ssbo.cbuf_index].U32) || index >= ssbos.size() ||
++                !Sirit::ValidId(ssbos[index].*ssbo_member)) {
++                continue;
++            }
+             const Id ssbo_addr_cbuf_offset{Const(ssbo.cbuf_offset / 8)};
+             const Id ssbo_size_cbuf_offset{Const(ssbo.cbuf_offset / 4 + 2)};
+             const Id ssbo_addr_pointer{OpAccessChain(
 diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
---- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:58:49.329081181 +0800
-+++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:58:49.343999179 +0800
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 17:57:12.637056262 +0800
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 17:57:12.652573751 +0800
 @@ -106,7 +106,7 @@
      };
      for (const auto& instruction : code) {
          const u32 op = instruction.Bits(0, 12);
 -        const bool uniform_destination = op == 0x291 || op == 0x2be || op == 0x2bf || op == 0x896 || op == 0x883 || op == 0x2a4 || op == 0x8a4 || op == 0x8a5 || op == 0x290 || op == 0x890 ||
-+        const bool uniform_destination = op == 0x291 || op == 0x2be || op == 0x2bf || op == 0x896 || op == 0x883 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x8a5 || op == 0x290 || op == 0x890 ||
++        const bool uniform_destination = op == 0x291 || op == 0x2be || op == 0x2bf || op == 0x896 || op == 0x883 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x499 || op == 0x8a5 || op == 0x290 || op == 0x890 ||
              op == 0x891 || op == 0x892 || op == 0x899 || op == 0x882 || op == 0xc82 || op == 0x2bd || op == 0x3c4 ||
              op == 0x3c2 || op == 0x886 || op == 0xab9 || op == 0xabb || op == 0x9c3 || op == 0x287 || op == 0x887 ||
              op == 0x292 || op == 0x299;
@@ -15,7 +33,7 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
              uses_extended_uniform_bank |= extended_uniform(instruction.Bits(32, 8));
              [[fallthrough]];
 -        case 0x8a4: case 0x8a5: case 0x890: case 0x891: case 0x892: case 0x899:
-+        case 0x8a4: case 0x4a4: case 0x8a5: case 0x890: case 0x891: case 0x892: case 0x899:
++        case 0x8a4: case 0x4a4: case 0x499: case 0x8a5: case 0x890: case 0x891: case 0x892: case 0x899:
              uses_extended_uniform_bank |= extended_uniform(instruction.Bits(24, 8)) || extended_uniform(instruction.Bits(64, 8));
              break;
          case 0x2be: case 0x2bf:
@@ -24,40 +42,94 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
              }
          }
 -        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x2bf || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x8a5 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
-+        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x2bf || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x8a5 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
++        uses_uniform_bank |= op == 0xf60 || op == 0xc13 || op == 0xc19 || op == 0xd06 || op == 0x2a5 || op == 0xd05 || op == 0xc09 || op == 0xf63 || op == 0xf66 || op == 0xf6c || op == 0xd08 || (op == 0x83b && instruction.Bits(91, 1)) || op == 0x2be || op == 0x2bf || op == 0x526 || op == 0x988 || (op == 0x984 && instruction.Bits(91, 1)) || op == 0xc11 || op == 0x883 || (op == 0x98e && instruction.Bits(91, 1)) || op == 0x291 || op == 0x896 || op == 0x892 || op == 0x89c || op == 0x3c4 || op == 0x2bd || op == 0xc10 || op == 0xc0b || op == 0xc0c || op == 0x986 || op == 0x981 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x8a4 || op == 0x4a4 || op == 0x499 || op == 0x8a5 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xc23 || op == 0xe23 || op == 0xc02 || op == 0x292 || op == 0x299 ||
                               op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || (op == 0x81c && instruction.Bits(67, 1));
      }
      const bool uses_async_copy = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
-@@ -311,7 +311,9 @@
+@@ -304,14 +304,18 @@
+             return ~0U;
+         };
+         // A guarded ULOP3 (@UPn) goes through the uniform predicate guard below, like the other uniform ALU ops.
++        // A predicate output (ULOP3.LUT UPn, ...: UPn = result != 0; MH Stories 3, in the flat-barrier retry of a compute)
++        // goes through the uniform predicate bank, like UISETP's.
+         if (opcode == 0x292 && (insn.Bits(40, 24) || insn.Bits(80, 1) ||
+-                                insn.Bits(81, 3) != 7 || insn.Bits(87, 4) != 15 || !insn.Bits(91, 1)))
++                                insn.Bits(87, 4) != 15 || !insn.Bits(91, 1)))
+             return fail(index, "native uniform logic mode");
+         // UIMAD.WIDE with an immediate (0x8a5: MH Stories 3's divisions by a constant, 1,214 shaders): as 0x825, its 64-bit
          // result and addend pairs adjacent in the register bank.
          if (opcode == 0x8a5 && (insn.Bits(16, 8) % 16 == 15 || (insn.Bits(64, 8) != 63 && insn.Bits(64, 8) % 16 == 15)))
              return fail(index, "native uniform wide multiply register pair");
 -        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x8a5 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
 +        // UIMAD URd, URa, URb, imm32 (0x4a4: the immediate as the addend; MH Stories 3: a compute on the way into the world),
 +        // as 0x424 with URb at bits 64..71.
-+        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x4a4 || opcode == 0x8a5 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
++        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x4a4 || opcode == 0x499 || opcode == 0x8a5 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
              const u32 dst = uniform_register(insn.Bits(16, 8));
              const u32 a = uniform_register(insn.Bits(24, 8));
              const u32 c = uniform_register(insn.Bits(64, 8));
-@@ -323,7 +325,7 @@
+@@ -323,16 +327,17 @@
                  if (b == ~0U) return fail(index, "native uniform arithmetic second register");
                  insn.words[1] = (insn.words[1] & ~0xffU) | b;
              }
 -            opcode = opcode == 0x291 ? 0x211 : opcode == 0x2a4 ? 0x224 : opcode == 0x2a5 ? 0x225 : opcode == 0x8a4 ? 0x824 : opcode == 0x8a5 ? 0x825 : opcode == 0x891 ? 0x811 : opcode == 0x892 ? 0x812 : opcode == 0x890 ? 0x810 : opcode == 0x292 ? 0x212 : 0x210;
-+            opcode = opcode == 0x291 ? 0x211 : opcode == 0x2a4 ? 0x224 : opcode == 0x2a5 ? 0x225 : opcode == 0x8a4 ? 0x824 : opcode == 0x4a4 ? 0x424 : opcode == 0x8a5 ? 0x825 : opcode == 0x891 ? 0x811 : opcode == 0x892 ? 0x812 : opcode == 0x890 ? 0x810 : opcode == 0x292 ? 0x212 : 0x210;
++            opcode = opcode == 0x291 ? 0x211 : opcode == 0x2a4 ? 0x224 : opcode == 0x2a5 ? 0x225 : opcode == 0x8a4 ? 0x824 : opcode == 0x4a4 ? 0x424 : opcode == 0x499 ? 0x419 : opcode == 0x8a5 ? 0x825 : opcode == 0x891 ? 0x811 : opcode == 0x892 ? 0x812 : opcode == 0x890 ? 0x810 : opcode == 0x292 ? 0x212 : 0x210;
          }
-         const bool uniform_predicate_bank = original_opcode == 0x290 || original_opcode == 0x890 || original_opcode == 0x892;
+-        const bool uniform_predicate_bank = original_opcode == 0x290 || original_opcode == 0x890 || original_opcode == 0x892;
++        const bool uniform_predicate_bank = original_opcode == 0x290 || original_opcode == 0x890 || original_opcode == 0x892 ||
++            (original_opcode == 0x292 && insn.Bits(81, 3) != 7);
          if (uniform_predicate_bank) {
-@@ -342,7 +344,7 @@
+             const auto map = [](u32 c) { return ((c & 7) == 7 ? 7U : 6U - (c & 7)) | (c & 8); };
+             const u32 execution = map(insn.Bits(12, 4));
+             insn.words[0] = (insn.words[0] & ~0xf000U) | (execution << 12);
+             const u32 first = map(insn.Bits(81, 3));
+             const u32 carry_a = map(insn.Bits(87, 4));
+-            if (original_opcode == 0x892) {
++            if (original_opcode == 0x892 || original_opcode == 0x292) {
+                 insn.words[2] = (insn.words[2] & ~((7U << 17) | (15U << 23))) |
+                     (first << 17) | (carry_a << 23);
+             } else {
+@@ -342,7 +347,7 @@
              }
          }
          const bool uniform_predication = !uniform_predicate_bank && (opcode == 0x899 || opcode == 0xabb || opcode == 0xab9 || opcode == 0xc82 || opcode == 0x882 ||
 -            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x8a5 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
-+            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x4a4 || original_opcode == 0x8a5 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
++            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x4a4 || original_opcode == 0x499 || original_opcode == 0x8a5 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
          const u32 native_predicate = insn.Bits(12, 4);
          const bool guarded_uniform = uniform_predication && native_predicate != 7;
          if (guarded_uniform && (native_predicate & 7) == 7)
-@@ -1801,14 +1803,14 @@
+@@ -1662,6 +1667,31 @@
+         case 0x3a1: { // MATCH.ALL.U32/U64 with only the all-equal predicate retained.
+             const u32 source = insn.Bits(24, 8), target = insn.Bits(81, 3);
+             const bool wide = insn.Bits(73, 1);
++            // MATCH.ANY (bit 79) Rd, Ra: the mask of the active lanes whose Ra equals this lane's (MH Stories 3: 256 pixel
++            // shaders, a scalarization loop over a per-pixel index). Unrolled over the 32 lanes: SHFL.IDX of each lane's value,
++            // compared with ours, its bit OR'ed in; the result kept to the active lanes (VOTE's ballot). R250 ballot, R251
++            // (and R249 for the high word) the shuffled value, R252 the mask, P6 the comparison (saved in R253).
++            if (insn.Bits(79, 1) && dest < 249 && target == 7 && source < 249 && (!wide || (!(source & 1) && source + 1 < 249)) &&
++                native_predicate == 7 && !insn.words[1] && !(insn.words[2] & ~0xe8200U) &&
++                (!wide || reserved_register <= 249)) {
++                save_predicate();
++                emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));  // ballot of the active lanes
++                mov_imm(252, 0);
++                for (u32 lane = 0; lane < 32; ++lane) {
++                    for (u32 word = 0; word < (wide ? 2U : 1U); ++word)  // SHFL.IDX, lane immediate (bit 28), c = 31 (bit 29)
++                        emit(0xef10000000070000ULL | (word ? 249U : 251U) | (u64{source + word} << 8) |
++                             (u64{lane} << 20) | (u64{1} << 28) | (u64{1} << 29) | (u64{31} << 34) | (u64{7} << 48));
++                    emit(0x5b60000000070000ULL | 7 | (u64{6} << 3) | (u64{source} << 8) |
++                         (u64{251} << 20) | (u64{7} << 39) | (u64{2} << 49));  // ISETP.EQ.U32 P6, Ra, R251
++                    if (wide)
++                        emit(0x5b60000000070000ULL | 7 | (u64{6} << 3) | (u64{source + 1} << 8) |
++                             (u64{249} << 20) | (u64{6} << 39) | (u64{2} << 49));  // ... AND P6
++                    emit(0x0420000000060000ULL | 252 | (u64{252} << 8) | (u64{1U << lane} << 20));  // @P6 LOP32I.OR
++                }
++                emit(0x5c40000000070000ULL | static_cast<u32>(dest) | (u64{252} << 8) | (u64{250} << 20) | (u64{7} << 48));
++                restore_predicate();
++                break;
++            }
+             if (dest != 255 || source >= 254 || (wide && (source & 1)) || target >= 6 ||
+                 native_predicate != 7 || insn.words[1] || (insn.words[2] & ~0xe0200U))
+                 return fail(index, "native warp match mode");
+@@ -1801,14 +1831,14 @@
                  (u64{1} << 48) | (u64{type} << 49) | (u64{operation} << 52));
              break;
          }
@@ -75,7 +147,149 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
                  (mask == 3 && ((dest & 1) || dest > 254)) ||
                  (mask == 15 && ((dest & 3) || dest > 252)))
                  return fail(index, "native formatted surface load mode");
-@@ -2350,16 +2352,22 @@
+@@ -1853,6 +1883,59 @@
+             const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
+             const u32 coordinate = insn.Bits(24, 8), operand = insn.Bits(32, 8);
+             const u32 dimension = insn.Bits(61, 3), size = insn.Bits(73, 3), operation = insn.Bits(87, 4);
++            // SURED.U64 (size 2; MH Stories 3: 211 shaders, MAX): Maxwell's SUATOM and Vulkan here have no 64-bit image
++            // atomics, so a read-modify-write of the 64-bit texel (SULD.D.64 / SUST.D.64, an R32G32_UINT image): not
++            // atomic between lanes on the same texel (a lost update keeps the other lane's value), which a max/min of
++            // packed depth keys tolerates. MIN/MAX store only when the new value wins; ADD/AND/OR/XOR/EXCH always store.
++            // R250:R251 the texel (and the result), R252 the handle, R253 the predicates; a guard (@Pg) on everything that
++            // matters, and for MIN/MAX two scratch predicates other than Pg, cleared before the guarded comparisons.
++            const u32 guard_reg = native_predicate & 7;
++            if (size == 2 && (insn.words[2] & ~(0xfU << 23) & ~(0x7U << 9)) == 0x0010e000 && !insn.Bits(59, 2) &&
++                dimension <= 5 && operation <= 8 && operation != 3 && operation != 4 && binding < 18 && offset <= 0x1fff &&
++                native_predicate != 15 && reserved_register <= 250 && !(operand & 1) && operand + 1 < reserved_register &&
++                coordinate + (dimension <= 1 ? 1U : dimension <= 3 ? 2U : 3U) <= reserved_register) {
++                const bool bindless = result.required_texture_buffer != ~0U && result.required_texture_buffer != binding;
++                if (bindless) {
++                    emit(0x4c98000000000000ULL | predicate | 252 | (u64{15} << 39) | (u64{offset} << 20) | (u64{binding} << 34));
++                } else {
++                    result.required_texture_buffer = binding;
++                }
++                const u64 where = (u64{coordinate} << 8) | (u64{dimension} << 33) | (u64{1} << 52) | (u64{5} << 20) |
++                                  (bindless ? (u64{252} << 39) : (u64{offset} << 36) | (u64{1} << 51));
++                emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{0x7f} << 20));  // P2R R253: save P0..P6
++                emit(0xeb00000000000000ULL | predicate | 250 | where);                      // SULD.D.64 R250:R251
++                const u32 lo = operand, hi = operand + 1;
++                if (operation == 1 || operation == 2) {
++                    const u64 cmp = operation == 2 ? 4 : 1;  // GT for MAX, LT for MIN (unsigned)
++                    u32 pa = 7, pb = 7;  // two predicates other than the guard's
++                    for (u32 k = 0; k < 6; ++k)
++                        if (k != guard_reg) { if (pa == 7) pa = k; else if (pb == 7) { pb = k; break; } }
++                    // Pa = false; under the guard: Pb = lo_new cmp lo_old; Pb = hi_new == hi_old AND Pb;
++                    // Pa = hi_new cmp hi_old OR Pb
++                    emit(0x5b60000000070000ULL | 7 | (u64{pa} << 3) | (u64{255} << 8) | (u64{255} << 20) | (u64{7} << 39) | (u64{5} << 49));
++                    emit(0x5b60000000000000ULL | predicate | 7 | (u64{pb} << 3) | (u64{lo} << 8) | (u64{250} << 20) | (u64{7} << 39) | (cmp << 49));
++                    emit(0x5b60000000000000ULL | predicate | 7 | (u64{pb} << 3) | (u64{hi} << 8) | (u64{251} << 20) | (u64{pb} << 39) | (u64{2} << 49));
++                    emit(0x5b60000000000000ULL | predicate | 7 | (u64{pa} << 3) | (u64{hi} << 8) | (u64{251} << 20) | (u64{pb} << 39) |
++                         (u64{1} << 45) | (cmp << 49));
++                    emit(0xeb20000000000000ULL | (u64{pa} << 16) | lo | (where & ~u64{0xff}));  // @Pa SUST.D.64 [coord], Rnew
++                } else {
++                    u32 data = lo;
++                    if (operation == 0) {  // ADD: IADD.CC low, IADD.X high
++                        emit(0x5c10000000000000ULL | predicate | 250 | (u64{lo} << 8) | (u64{250} << 20) | (u64{1} << 47));
++                        emit(0x5c10000000000000ULL | predicate | 251 | (u64{hi} << 8) | (u64{251} << 20) | (u64{1} << 43));
++                        data = 250;
++                    } else if (operation >= 5 && operation <= 7) {  // AND / OR / XOR, word by word
++                        const u64 op = operation - 5;
++                        for (u32 w = 0; w < 2; ++w)
++                            emit(0x5c40000000000000ULL | predicate | (250 + w) | (u64{lo + w} << 8) | (u64{250 + w} << 20) | (op << 41) |
++                                 (u64{7} << 48));
++                        data = 250;
++                    }
++                    emit(0xeb20000000000000ULL | predicate | data | (where & ~u64{0xff}));  // SUST.D.64 [coord], data
++                }
++                emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{0x7f} << 20));  // R2P: restore P0..P6
++                break;
++            }
+             if ((insn.words[2] & ~(0xfU << 23) & ~(0x7U << 9)) != 0x0010e000 || insn.Bits(59, 2) || dimension > 5 ||
+                 size > 1 || operation > 7 || binding >= 18 || offset > 0x1fff || operand >= reserved_register ||
+                 coordinate + (dimension <= 1 ? 1U : dimension <= 3 ? 2U : 3U) > reserved_register)
+@@ -1917,6 +2000,30 @@
+             emit(base(0x3828000000000000ULL) | (u64{insn.words[1]} << 8) |
+                 (u64{1} << 39) | (u64{1} << 40));
+             break;
++        case 0x619: { // SHF.L/R.U32 with C (the high word) an immediate (0x419) or a constant (0x619), B the count
++            // in Rb (64..71). MH Stories 3: SHF.L.U32.HI Rd, RZ, Rs, c[..] (c << s) in 49 shaders, and the uniform 0x499
++            // (as 0x419) in 51. Maxwell's SHF.R gives the low word of {C:A} >> s, SHF.L the high word of {C:A} << s;
++            // the other halves as for 0x219.
++            const bool right = insn.Bits(76, 1) != 0, high_result = insn.Bits(80, 1) != 0;
++            if (insn.Bits(73, 2) != 3 || (insn.words[2] & ~(0x000118ffU | 0x08000000U | 0xe00U)) != 0 ||
++                (opcode == 0x619 && insn.Bits(62, 2)))
++                return fail(index, "native funnel-shift constant mode");
++            const u32 lo = insn.Bits(24, 8);
++            const u32 count_reg = operand(1, false);
++            const u32 hi = operand(2, false);
++            if (!operand_error.empty()) return fail(index, operand_error);
++            u32 a_reg, c_reg;
++            if (right) {
++                a_reg = high_result ? hi : lo;
++                c_reg = high_result ? 255U : hi;
++            } else {
++                a_reg = high_result ? lo : 255U;
++                c_reg = high_result ? hi : lo;
++            }
++            emit(base(right ? 0x5cf8000000000000ULL : 0x5bf8000000000000ULL) | (u64{a_reg} << 8) |
++                 (u64{count_reg} << 20) | (u64{c_reg} << 39) | (u64{insn.Bits(75, 1)} << 50));
++            break;
++        }
+         case 0x219: case 0xa19: case 0xc19: { // U32 shifts with a zero word outside the selected result.
+             const u32 low = insn.Bits(24, 8), high = insn.Bits(64, 8);
+             const u32 shift = opcode == 0xa19 ? materialize(2, 0, 251, false, false) :
+@@ -2107,14 +2214,19 @@
+             const u32 output = insn.Bits(81, 3), condition = insn.Bits(87, 3);
+             const u32 combine = insn.Bits(74, 2);
+             const u32 a = uniform_register(insn.Bits(24, 8)), b = opcode == 0x88c ? 252U : uniform_register(insn.Bits(32, 8));
++            // A guard (@UPn / @!UPn, bits 12..15; MH Stories 3: 273 shaders) predicates the comparison itself: with the
++            // uniform predicates loaded into P0..P6 (UPn as P(6 - n)) a false guard leaves the output as it was.
++            const u32 guard_index = native_predicate & 7, guard_negated = native_predicate >> 3 & 1;
+             if (output == 7 || insn.Bits(84, 3) != 7 || insn.Bits(72, 1) || combine > 2 ||
+-                native_predicate != 7 || a == ~0U || b == ~0U)
++                (guard_index == 7 && guard_negated) || a == ~0U || b == ~0U)
+                 return fail(index, "native uniform comparison mode");
++            const u64 compare_guard = guard_index == 7 ? 0x0000000000070000ULL :
++                (u64{6 - guard_index} << 16) | (u64{guard_negated} << 19);
+             const u32 temporary = 6 - output, mask = 1U << temporary;
+             if (opcode == 0x88c) mov_imm(252, insn.words[1]);
+             emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{0x7f} << 20));
+             emit(0x38f0000000070000ULL | (u64{239} << 8) | (u64{0x7f} << 20));
+-            emit(0x5b60000000070000ULL | 7 | (u64{temporary} << 3) |
++            emit(0x5b60000000000000ULL | compare_guard | 7 | (u64{temporary} << 3) |
+                 (u64{a} << 8) | (u64{b} << 20) | (u64{condition == 7 ? 7 : 6 - condition} << 39) |
+                 (u64{insn.Bits(90, 1)} << 42) | (u64{combine} << 45) |
+                 (u64{insn.Bits(73, 1)} << 48) | (u64{insn.Bits(76, 3)} << 49));
+@@ -2126,8 +2238,11 @@
+             const u32 condition = insn.Bits(87, 3);
+             const u32 target = uniform_register(static_cast<u32>(dest));
+             const u32 a = uniform_register(insn.Bits(24, 8)), b = opcode == 0x887 ? 252U : uniform_register(insn.Bits(32, 8));
++            // A guard (@UPn / @!UPn; MH Stories 3: 272 shaders, after a guarded UISETP) predicates the SEL: a false guard
++            // leaves the destination as it was.
++            const u32 sel_guard = insn.Bits(12, 3), sel_guard_negated = insn.Bits(15, 1);
+             if (condition > 6 || target == ~0U || a == ~0U || b == ~0U ||
+-                insn.Bits(12, 4) != 7 || (insn.words[2] & ~0x07800000U) != 0x08000000U)
++                (sel_guard == 7 && sel_guard_negated) || (insn.words[2] & ~0x07800000U) != 0x08000000U)
+                 return fail(index, "native uniform select mode");
+             if (opcode == 0x887 && index > 0 && insn.words[1] <= 0x7ffff &&
+                 code[index - 1].Bits(0, 12) == 0x88c &&
+@@ -2141,10 +2256,13 @@
+                 break;
+             }
+             if (opcode == 0x887) mov_imm(252, insn.words[1]);
+-            const u32 temporary = 6 - condition, mask = 1U << temporary;
++            const u32 temporary = 6 - condition;
++            const u32 mask = (1U << temporary) | (sel_guard == 7 ? 0U : 1U << (6 - sel_guard));
++            const u64 sel_predicate = sel_guard == 7 ? 0x0000000000070000ULL :
++                (u64{6 - sel_guard} << 16) | (u64{sel_guard_negated} << 19);
+             emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{mask} << 20));
+             emit(0x38f0000000070000ULL | (u64{239} << 8) | (u64{mask} << 20));
+-            emit(0x5ca0000000070000ULL | target | (u64{a} << 8) | (u64{b} << 20) |
++            emit(0x5ca0000000000000ULL | sel_predicate | target | (u64{a} << 8) | (u64{b} << 20) |
+                 (u64{temporary} << 39) | (u64{insn.Bits(90, 1)} << 42));
+             emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{mask} << 20));
+             break;
+@@ -2350,16 +2468,22 @@
          }
          case 0xb6f: { // TXQ dimensions or mip count; results are packed by mask like Maxwell TXQ.
              const u32 mask = insn.Bits(72, 4);
@@ -101,7 +315,7 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
                   (u64{1} << 22) | (u64{mask} << 31) | (u64{insn.Bits(40, 14)} << 36) |
                   (u64{insn.Bits(90, 1)} << 49));
              break;
-@@ -2505,6 +2513,31 @@
+@@ -2505,6 +2629,31 @@
                  for (u32 k = 0; k < static_cast<u32>(std::popcount(mask)); ++k) copy(static_cast<u32>(dest) + k, 248 + k);
                  break;
              }
@@ -133,3 +347,52 @@ diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shade
              if (!insn.Bits(60, 1) || (dimension != 0 && dimension != 1 && !array && !volume) ||
                  swizzle == ~0U || insn.Bits(76, 5) ||
                  insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||
+@@ -3452,10 +3601,11 @@
+                 (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));
+             break;
+         }
+-        case 0x20a: case 0x80a: case 0xa0a: { // FSET.BF, combined with a predicate (AND/OR/XOR)
++        case 0x20a: case 0x80a: case 0xa0a: case 0xc0a: { // FSET.BF, combined with a predicate (AND/OR/XOR)
+             // The combine predicate (bits 87-90) and operation (bits 74-75) map directly onto
+-            // Maxwell FSET; this covers the FastFusion PT-OR form as well.
+-            if (insn.Bits(64, 8) || insn.Bits(74, 2) == 3 || insn.Bits(81, 6) || insn.Bits(91, 1))
++            // Maxwell FSET; this covers the FastFusion PT-OR form as well. 0xc0a: B a uniform register (bit 91 marks it;
++            // MH Stories 3: 86 shaders).
++            if (insn.Bits(64, 8) || insn.Bits(74, 2) == 3 || insn.Bits(81, 6) || (insn.Bits(91, 1) && opcode != 0xc0a))
+                 return fail(index, "native floating comparison output mode");
+             const u32 a = operand(0), b = operand(1);
+             emit(base(0x5800000000000000ULL) | (u64{a} << 8) | (u64{b} << 20) |
+@@ -3627,8 +3777,31 @@
+             break;
+         }
+         case 0x419: { // SHF.L.U32.HI with zero low word and immediate high word.
+-            if (insn.Bits(24, 8) != 255 || (insn.words[2] & ~0x8ffU) != 0x00010600)
+-                return fail(index, "native immediate-word left shift mode");
++            if (insn.Bits(24, 8) != 255 || (insn.words[2] & ~0x8ffU) != 0x00010600) {
++                // Any other U32 form (the uniform 0x499 included): as 0x619 below, the immediate as C.
++                // in Rb (64..71). MH Stories 3: SHF.L.U32.HI Rd, RZ, Rs, c[..] (c << s) in 49 shaders, and the uniform 0x499
++                // (as 0x419) in 51. Maxwell's SHF.R gives the low word of {C:A} >> s, SHF.L the high word of {C:A} << s;
++                // the other halves as for 0x219.
++                const bool right = insn.Bits(76, 1) != 0, high_result = insn.Bits(80, 1) != 0;
++                if (insn.Bits(73, 2) != 3 || (insn.words[2] & ~(0x000118ffU | 0x08000000U | 0xe00U)) != 0 ||
++                    (opcode == 0x619 && insn.Bits(62, 2)))
++                    return fail(index, "native funnel-shift constant mode");
++                const u32 lo = insn.Bits(24, 8);
++                const u32 count_reg = operand(1, false);
++                const u32 hi = operand(2, false);
++                if (!operand_error.empty()) return fail(index, operand_error);
++                u32 a_reg, c_reg;
++                if (right) {
++                    a_reg = high_result ? hi : lo;
++                    c_reg = high_result ? 255U : hi;
++                } else {
++                    a_reg = high_result ? lo : 255U;
++                    c_reg = high_result ? hi : lo;
++                }
++                emit(base(right ? 0x5cf8000000000000ULL : 0x5bf8000000000000ULL) | (u64{a_reg} << 8) |
++                     (u64{count_reg} << 20) | (u64{c_reg} << 39) | (u64{insn.Bits(75, 1)} << 50));
++                break;
++            }
+             mov_imm(251, insn.words[1]);
+             emit(base(0x5c48000000000000ULL) | (u64{251} << 8) |
+                  (u64{insn.Bits(64, 8)} << 20) | (u64{insn.Bits(75, 1)} << 39));

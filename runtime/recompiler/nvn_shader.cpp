@@ -120,6 +120,19 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
         }
         if (status == Shader::Ampere::ProgramCaptureState::Result::Complete) break;
     }
+    // A register-relative BRX (0x949) whose targets aren't in a c1 table: the code after the last EXIT the capture saw can
+    // be one of its targets (MH Stories 3: compute c94c4b1a8ced4e91, BRX R4 - 0x460 reaching 0x5e0, past the EXIT at
+    // 0x5d0). The whole length the control section gives is the shader's: taken when there is such a branch.
+    if (native.size() < count &&
+        std::any_of(native.begin(), native.end(), [](const Instruction& i) { return i.Bits(0, 12) == 0x949; }) &&
+        !getenv("NVN2_SIN_CODIGO_ENTERO"))
+    {
+        // up to the last unconditional EXIT in that length (after it: the padding, a self branch and zeros)
+        u32 last_exit = 0;
+        for (u32 index = static_cast<u32>(native.size()); index < count; index++)
+            if (const auto i = read(index); i && i->Bits(0, 12) == 0x94d && i->Bits(12, 4) == 7) last_exit = index;
+        for (u32 index = static_cast<u32>(native.size()); index <= last_exit; index++) native.push_back(*read(index));
+    }
     Shader::Ampere::ResolveCaptureIndirectBranches(native, capture, header, read, [&](u32 bank, u32 offset) -> u32 {
         u32 v = 0;
         if (bank == 1 && options.constants && offset + 4 <= options.constants_size)
@@ -135,6 +148,7 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
         // Convergence barriers the token lowering can't express: without them (LowerToMaxwell's flat_barriers).
         Shader::Ampere::LoweredProgram flat = Shader::Ampere::LowerToMaxwell(native, traps, true, true);
         if (flat) lowered = std::move(flat);
+        else if (getenv("NVN_FLAT_ERROR")) std::fprintf(stderr, "flat: %s at %#x\n", std::string(flat.error).c_str(), flat.error_offset);
     }
     if (!lowered) {
         char text[160];

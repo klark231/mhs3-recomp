@@ -73,7 +73,7 @@ void start_warmup();
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
-constexpr uint32_t kKeyVersion = 30;  // 30: UIMAD with an immediate addend (0x4a4), 3D SULD.P; 29: TXQ with a level register, TLD.LL on 2D arrays (patch txq-tld-ll); 0.26z24: raw global memory without Int64 (uvec2 addresses) instead of zeros  // 27: predicated REDUX; 26: TLD4/TEX/TLD .F16 results through a register handle, TLD.LZ with an offset, SURED, FRND.F16, F2I from a high half, I2F to F16, F16 packs no longer swapped; 25: NVN2 compute handle tables: combined (0xb3), separate textures (0xb4), separate samplers (0xb5), Translated::nvn2_c0[10]; 24: compute texture count from 0xb4; 23: Switch 2 S32 shared atomics and warp min/max (REDUX.S32), 1D surface stores; 22: NVN2 bindless constant buffers (cx[URh]: global loads at the handle; storage buffers bound from a handle, Resource::is_handle), compute c0 laid out per shader (Translated::nvn2_c0), push constant banks 24..29 (constant_buffer_used[32]); 21: the Switch 2 control section (0xd8 bytes) in the key, as the translator reads it (shaders broken only after a restart); 20: Switch 2 compute reads its uniform buffer 13 table as c16 (IndirectConstantBank: pointers and texture/image handles tracked), USHF/UPRMT/TXQ.B/guarded ULOP3 lowering; 19: Switch 2 code copied at nvnProgramSetShaders (what was cached under a print was another shader); 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
+constexpr uint32_t kKeyVersion = 31;  // 31: guarded UISETP/USEL, MATCH.ANY, SURED.U64, ULOP3 predicate, FSET uniform B, SHF with constant C, whole code for BRX shaders, global-memory buffers skipped when undeclared; 30: UIMAD with an immediate addend (0x4a4), 3D SULD.P; 29: TXQ with a level register, TLD.LL on 2D arrays (patch txq-tld-ll); 0.26z24: raw global memory without Int64 (uvec2 addresses) instead of zeros  // 27: predicated REDUX; 26: TLD4/TEX/TLD .F16 results through a register handle, TLD.LZ with an offset, SURED, FRND.F16, F2I from a high half, I2F to F16, F16 packs no longer swapped; 25: NVN2 compute handle tables: combined (0xb3), separate textures (0xb4), separate samplers (0xb5), Translated::nvn2_c0[10]; 24: compute texture count from 0xb4; 23: Switch 2 S32 shared atomics and warp min/max (REDUX.S32), 1D surface stores; 22: NVN2 bindless constant buffers (cx[URh]: global loads at the handle; storage buffers bound from a handle, Resource::is_handle), compute c0 laid out per shader (Translated::nvn2_c0), push constant banks 24..29 (constant_buffer_used[32]); 21: the Switch 2 control section (0xd8 bytes) in the key, as the translator reads it (shaders broken only after a restart); 20: Switch 2 compute reads its uniform buffer 13 table as c16 (IndirectConstantBank: pointers and texture/image handles tracked), USHF/UPRMT/TXQ.B/guarded ULOP3 lowering; 19: Switch 2 code copied at nvnProgramSetShaders (what was cached under a print was another shader); 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/sin_cache_spirv al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
@@ -389,6 +389,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     auto start = std::chrono::steady_clock::now();
     nvnshader::Options options;
     options.convert_depth_mode = nvn::g_depth_mode == 0;
+    bool nvn2_not_graphics = false;  // ensure_translated's deferral: an NVN2 compute (or mesh...) stage
     if (out.control) {  // compute: inicio del código (+0x708), workgroup (+0x748) y memoria compartida (+0x754)
         const auto* control = static_cast<const uint8_t*>(out.control);
         memcpy(&options.compute_code_offset, control + 0x708, 4);
@@ -398,7 +399,17 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         uint32_t stage = 0;
         memcpy(&stage, control + 0x714, 4);
         options.compute_hint = stage == 5;
-        if (nvnshader::is_nvn2_control(control)) options.nvn2_control = control;  // Switch 2: Ampere code
+        if (nvnshader::is_nvn2_control(control)) {
+            options.nvn2_control = control;  // Switch 2: Ampere code
+            // NVN2 keeps the stage at +0x56 (5 compute; 0..2 vertex, pixel, geometry), not at +0x714: read there, every
+            // Switch 2 compute counted as graphics and was deferred to the background thread with the draws of recurring
+            // passes, and its dispatches were skipped until it was ready. A one-time dispatch was lost for good: P3R's
+            // area lighting builds (volumetric lightmap, at each load: green, white or magenta light until the next load,
+            // different from load to load) and MH Stories 3's GPU-driven passes. Found through the P3R-Android port's
+            // notes (ducvd89: "Wait for lighting shaders"). Anything not vertex, pixel or geometry is not deferred.
+            // (Not options.compute_hint: that one is in the cache key and the translator's own test.)
+            nvn2_not_graphics = control[0x56] > 2;
+        }
         options.vertex_b_offset = vertex_b_offset(control);
         if (options.vertex_b_offset) {  // en un vertex shader esos campos son sus programas, no el workgroup
             for (uint32_t& w : options.workgroup) w = 1;
@@ -559,7 +570,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool cached = cacheable && nvn::spirv_cache::global().find(key, out.shader);
     if (cached) out.cache_key = key;  // el precalentado de pipelines la apunta
     if (!cached && t_defer && cacheable &&  // en segundo plano (ensure_translated)
-        ((compute || options.compute_hint) ? deferrable(print) : t_defer_graphics)) {
+        ((compute || options.compute_hint || nvn2_not_graphics) ? deferrable(print) : t_defer_graphics)) {
         t_deferred = true;
         return false;
     }
