@@ -1,0 +1,61 @@
+diff -ruN a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:33:16.410080763 +0800
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h	2026-12-24 16:33:16.423691534 +0800
+@@ -2350,16 +2350,22 @@
+         }
+         case 0xb6f: { // TXQ dimensions or mip count; results are packed by mask like Maxwell TXQ.
+             const u32 mask = insn.Bits(72, 4);
+-            if (insn.Bits(59, 5) || insn.Bits(64, 8) != 255 || (mask != 1 && mask != 2 && mask != 3 && mask != 8) ||
++            // The mip level in the register at bits 64..71 when there is one (as in the bindless 0x370 form), else Ra.
++            // Any mask: the results go to consecutive registers, as Maxwell's TXQ (MH Stories 3: width, height and depth
++            // of a level, mask 7, in two computes on the way into the world).
++            const u32 level_reg = insn.Bits(64, 8) != 255 ? insn.Bits(64, 8) : insn.Bits(24, 8);
++            const u32 results = static_cast<u32>(std::popcount(mask));
++            if (insn.Bits(59, 5) || !mask ||
+                 insn.Bits(76, 14) || insn.Bits(91, 1) || insn.Bits(54, 5) >= 18 ||
+                 insn.Bits(40, 14) > 0x1fff ||
+-                (mask == 3 ? ((dest & 1) || dest >= 254) : dest >= 255))
++                (mask == 3 && insn.Bits(64, 8) == 255 ? ((dest & 1) || dest >= 254) :
++                 dest >= 255 || dest + results > reserved_register))
+                 return fail(index, "native texture dimension query mode");
+             const u32 binding = insn.Bits(54, 5);
+             if (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding)
+                 return fail(index, "native texture descriptor buffer conflict");
+             result.required_texture_buffer = binding;
+-            emit(0xdf48000000000000ULL | predicate | dest | (u64{insn.Bits(24, 8)} << 8) |
++            emit(0xdf48000000000000ULL | predicate | dest | (u64{level_reg} << 8) |
+                  (u64{1} << 22) | (u64{mask} << 31) | (u64{insn.Bits(40, 14)} << 36) |
+                  (u64{insn.Bits(90, 1)} << 49));
+             break;
+@@ -2505,6 +2511,31 @@
+                 for (u32 k = 0; k < static_cast<u32>(std::popcount(mask)); ++k) copy(static_cast<u32>(dest) + k, 248 + k);
+                 break;
+             }
++            // TLD.LL on a 2D array (bits 87..89 = 3: the level in a register, not LZ): layer Ra, x Ra + 1, y Rb, level
++            // Rb + 1, as Maxwell's TLD.B with .LL (bit 55) and the handle read from its constant buffer word. MH Stories
++            // 3: three computes on the way into the world (shadow cascades read by level).
++            if (insn.Bits(60, 1) && array && insn.Bits(87, 3) == 3 && !insn.Bits(76, 5) && insn.Bits(81, 3) == 7 &&
++                !insn.Bits(59, 1) && mask && insn.Bits(40, 14) <= 0x1fff && insn.Bits(54, 5) < 18 && dest != 255 &&
++                reserved_register <= 248 && source_a + 1 < reserved_register && source_b + 1 < reserved_register &&
++                (!split || second_dest < reserved_register) &&
++                (split || static_cast<u32>(dest) + static_cast<u32>(std::popcount(mask)) <= reserved_register)) {
++                const auto copy = [&](u32 target, u32 source) {
++                    emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
++                };
++                copy(248, source_a);
++                copy(249, source_a + 1);
++                copy(250, source_b);
++                emit(0x4c98000000000000ULL | predicate | 251 | (u64{15} << 39) |
++                     (u64{insn.Bits(40, 14)} << 20) | (u64{insn.Bits(54, 5)} << 34));  // the handle word
++                copy(252, source_b + 1);  // the level
++                emit(0xdd00000000000000ULL | predicate | 248 | (u64{248} << 8) | (u64{251} << 20) |
++                     (u64{3} << 28) | (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51) |
++                     (u64{1} << 55));
++                const u32 count = static_cast<u32>(std::popcount(mask));
++                for (u32 k = 0; k < count; ++k)
++                    copy(!split || k < 2 ? static_cast<u32>(dest) + k : second_dest + k - 2, 248 + k);
++                break;
++            }
+             if (!insn.Bits(60, 1) || (dimension != 0 && dimension != 1 && !array && !volume) ||
+                 swizzle == ~0U || insn.Bits(76, 5) ||
+                 insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||
