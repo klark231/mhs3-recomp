@@ -3556,6 +3556,7 @@ private:
     // por una lectura (un SSBO o el origen de una copia que cae en parte en lo de la GPU), que meten en la unión bytes que
     // solo escribe la CPU: si la CPU los reescribe sin un comando, la unión entera se tira.
     bool keep_gpu_overlays_ = true, merge_reads_ = true;
+    bool mirror_pointer_ssbos_ = true;  // interruptor sin_espejo_punteros (read_flags)
     bool stencil_off_ = false;   // DEPURACIÓN: interruptor sin_stencil (pipelines sin stencil test)
     bool logic_off_ = false;     // interruptor sin_logica: pipelines sin la operación lógica del juego (como antes)
     bool logic_or_off_ = false;  // interruptor sin_or_emulado: sin logicOp, el OR del juego se queda en COPY (como antes)
@@ -3741,6 +3742,8 @@ private:
         bool watched = false;         // con vigilancia de escrituras (nnsdk/watch.h): sin hashes
         uint64_t checked = 0;         // submit_index_ de la última revisión
         uint64_t used_frame = 0, used_submit = 0;  // último frame y envío de Vulkan que lo usaron (para soltarlo)
+        // The GPU wrote an overlay inside it since its overlays were last copied in (mark_mirrors_gpu_dirty).
+        bool gpu_dirty = false;
     };
     static constexpr uint64_t kMirrorMin = 1ull << 20, kMirrorPage = 64ull << 10, kMirrorBudget = 384ull << 20;
     std::map<uint64_t, Mirror> mirrors_;  // por dirección de inicio
@@ -3751,6 +3754,19 @@ private:
     // el primer draw de cada cascada, píxel 08ab44f0a529a808): en la cascada 0 los árboles solo salían en rectángulos.
     // Una línea por espejo y tipo de escritura, siempre (es una búsqueda en un map de ~50); de los de menos de 16 MB, 32.
     void note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const char* what);
+    // P3R (green cast, exposure flickering frame to frame): a mirror copies the game's memory, but small ranges inside it
+    // that the GPU writes (a 288-byte result of a 1x1 compute inside a 1.4 MB buffer read whole) live in overlays, and
+    // whoever read the mirror got what the CPU last wrote there instead. Now the mirror takes those overlays too: after
+    // its pages are uploaded, and again before the next read once the GPU writes one of them (gpu_dirty).
+    // <data>/sin_espejo_overlays (live): as before.
+    void mark_mirrors_gpu_dirty(uint64_t address, uint64_t size) {
+        if (mirrors_.empty() || !address || !size) return;
+        auto it = mirrors_.upper_bound(address + size - 1);
+        for (int k = 0; k < 4 && it != mirrors_.begin(); k++) {
+            --it;
+            if (it->first + it->second.size > address) it->second.gpu_dirty = true;
+        }
+    }
     void note_texture_gpu_write(const Texture& t, const char* what) {
         {  // DEPURACIÓN (miniatura de la partida): texturas pequeñas o lineales que escribe la GPU
             static int logged = 0;
@@ -6402,6 +6418,7 @@ void Executor::read_flags() {
     buffer_cache_.stagger = NVN_FLAG("huella_vertices_cada_4");
     templates_ = NVN_FLAG("plantillas");
     skip_set1_ = !NVN_FLAG("sin_saltar_set1");
+    mirror_pointer_ssbos_ = !NVN_FLAG("sin_espejo_punteros");
     memo_layout_ = !NVN_FLAG("sin_memo_layout");
     front_layouts_ = !NVN_FLAG("sin_tabla_layouts");
     buffer_cache_.watch = NVN_FLAG("vigilar_vertices");
@@ -14944,10 +14961,18 @@ void Executor::draw(const cmd::Draw& in) {
         if (!st_.stages[s]) continue;
         const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
         for (const Resource& r : st_.stages[s]->shader.resources) {
-            if (r.kind != Resource::StorageBuffer || r.is_written || r.cbuf_index != 0 || r.cbuf_offset < base ||
-                r.cbuf_offset >= base + 16 * kMaxStorage)
+            if (r.kind != Resource::StorageBuffer || r.is_written) continue;
+            BufferRange range{};
+            if (r.cbuf_index == 0 && r.cbuf_offset >= base && r.cbuf_offset < base + 16 * kMaxStorage) {
+                range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            } else if (r.cbuf_index == 0 || !mirror_pointer_ssbos_ || !pointer_storage(s, r, range)) {
+                // P3R: storage buffers the game passes by pointer (Unreal's NVN2 RHI; pointer_storage) were never checked
+                // here, so the bind inside the pass (mirror(..., false)) found no mirror ready and copied the game's
+                // memory: without the overlays the GPU wrote inside (the 2 KB results the deferred lighting pass
+                // f43bb2c176f8802e reads in a 1.5 MB buffer; green at 2048 on the title screen, exposure flicker).
+                // Now they get their mirror, overlays included, before the pass. <data>/sin_espejo_punteros (live): as before.
                 continue;
-            const BufferRange& range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            }
             VkDeviceSize off = 0;
             if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off))
                 mirror(range.address, range.size, &off);
@@ -16488,7 +16513,8 @@ bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
     // devolución sigue como antes).
     if (auto it = overlays_.upper_bound(dst);
         keep_gpu_overlays_ && it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size)
-        std::prev(it)->second.writers |= kWrittenByCopy, std::prev(it)->second.written_frame = frame_;
+        std::prev(it)->second.writers |= kWrittenByCopy, std::prev(it)->second.written_frame = frame_,
+            mark_mirrors_gpu_dirty(std::prev(it)->first, std::prev(it)->second.size);
     // Skinning adelantado: una copia en la GPU a una paleta también cuenta para su ventana.
     if (auto it = overlays_.upper_bound(dst);
         !skin_pals_.empty() && it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size)
@@ -16498,6 +16524,7 @@ bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
 
 void Executor::note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const char* what) {
     if (mirrors_.empty() || !address || !size) return;
+    mark_mirrors_gpu_dirty(address, size);
     static std::set<std::pair<uint64_t, const char*>> logged;  // (espejo, tipo): los tipos son literales
     auto it = mirrors_.upper_bound(address + size - 1);           // el primero que empieza después del rango
     for (int k = 0; k < 4 && it != mirrors_.begin(); k++) {       // los anteriores (pueden solaparse entre ellos)
@@ -16578,13 +16605,18 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
     m->used_frame = frame_;
     m->used_submit = submitted_.load(std::memory_order_relaxed) + 1;
     *offset = address - base;
-    if (m->checked == submit_index_) return m;
+    // Pages checked in this submit already: only the GPU's overlays may be new (and only where uploading is allowed;
+    // inside a pass the copy waits for the next draw that may).
+    const bool cpu_check = m->checked != submit_index_;
+    const bool with_overlays = keep_gpu_overlays_ && !NVN_FLAG("sin_espejo_overlays");
+    if (!cpu_check && (!m->gpu_dirty || !with_overlays || !may_upload)) return m;
     // Revisión: las páginas que cambiaron (todas la primera vez), en tramos seguidos, por el staging. Vigilado, lo
     // dicen las escrituras que saltaron (y las páginas quedan cerradas antes de copiarlas); si no, el hash.
     std::vector<std::pair<size_t, size_t>> byte_runs;  // (offset, bytes)
     std::optional<LoadTimer> check_timer;
     check_timer.emplace(*this, kLdMirrorCheck);
-    if (m->watched) {
+    if (!cpu_check) {
+    } else if (m->watched) {
         nnsdk::watch::collect(base, m->size, m->pages, &byte_runs);
     } else {
         const size_t n = static_cast<size_t>((m->size + kMirrorPage - 1) / kMirrorPage);
@@ -16623,20 +16655,52 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
             at += len;
         }
     m->checked = submit_index_;
-    if (!copies.empty() && mirror_batch_) {  // preload_mirrors: fuera de todo pase, la barrera de antes una vez para todos
+    // The overlays the GPU wrote inside, over the pages: on top of every page upload (that just put the CPU's bytes
+    // back there) and whenever one was written since (gpu_dirty).
+    std::vector<std::pair<VkBuffer, VkBufferCopy>> gpu_copies;
+    if (with_overlays && (m->gpu_dirty || !copies.empty())) {
+        auto o = overlays_.upper_bound(base);
+        if (o != overlays_.begin()) --o;
+        for (; o != overlays_.end() && o->first < base + m->size; ++o) {
+            const Overlay& ov = o->second;
+            if (!ov.writers || !ov.buffer || o->first + ov.size <= base) continue;
+            const uint64_t from = std::max(o->first, base), to = std::min(o->first + ov.size, base + m->size);
+            gpu_copies.push_back({ov.buffer, VkBufferCopy{ov.offset + (from - o->first), from - base, to - from}});
+        }
+        static int logged = 0;
+        if (!gpu_copies.empty() && nvn::first_times(logged, 8))
+            NVN_LOG("espejo %#llx+%llu KB: %zu overlays escritos por la GPU copiados dentro (el primero %#llx+%llu)\n",
+                    static_cast<unsigned long long>(base), static_cast<unsigned long long>(m->size >> 10), gpu_copies.size(),
+                    static_cast<unsigned long long>(base + gpu_copies[0].second.dstOffset),
+                    static_cast<unsigned long long>(gpu_copies[0].second.size));
+    }
+    m->gpu_dirty = false;
+    auto record = [&] {
+        for (auto& [a, region] : copies) vkCmdCopyBuffer(cmd_, a.buffer, m->buffer, 1, &region);
+        if (!copies.empty() && !gpu_copies.empty()) {  // the pages first, then the GPU's bytes over them
+            VkMemoryBarrier ww{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ww.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            ww.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &ww, 0, nullptr, 0,
+                                 nullptr);
+        }
+        for (auto& [buffer, region] : gpu_copies) vkCmdCopyBuffer(cmd_, buffer, m->buffer, 1, &region);
+    };
+    const bool any = !copies.empty() || !gpu_copies.empty();
+    if (any && mirror_batch_) {  // preload_mirrors: fuera de todo pase, la barrera de antes una vez para todos
         if (!mirror_batch_barrier_) full_barrier(), mirror_batch_barrier_ = true;
         note_gpu_work();
-        for (auto& [a, region] : copies) vkCmdCopyBuffer(cmd_, a.buffer, m->buffer, 1, &region);
+        record();
         prof_mirror_preloads_++;
         return m;
     }
-    if (!copies.empty()) {
+    if (any) {
         split_why_ = "subida de espejo";
         end_render_pass();
         st_.rt_dirty = true;
-        full_barrier();  // lo que lo leía antes, terminado
+        full_barrier();  // lo que lo leía antes (y lo que escribió los overlays), terminado
         note_gpu_work();
-        for (auto& [a, region] : copies) vkCmdCopyBuffer(cmd_, a.buffer, m->buffer, 1, &region);
+        record();
         full_barrier();
     }
     return m;
