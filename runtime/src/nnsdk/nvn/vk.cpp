@@ -295,6 +295,29 @@ bool create(VkContext& c, bool system_driver) {
                     NVN_LOG("robustBufferAccess2: sí\n");
                 }
             }
+    // robustImageAccess (VK_EXT_image_robustness, core in 1.3): a storage image write or texel fetch outside the image
+    // is dropped (or reads 0) instead of reaching other memory. On Maxwell an unbound or smaller image does that by
+    // itself; here an image the game leaves unbound gets the 1x1 dummy (dummy_storage_), and a fragment shader writing
+    // it at every pixel wrote past it. MH Stories 3: the 1264x712 lighting pass (e3a79e37705e2fb5, an image written at
+    // c2[0x120]) lost the GPU on Qualcomm's driver when entering the world. Cheap (bounds on images only).
+    // <data>/sin_robustez_imagen: off, as before.
+    VkPhysicalDeviceImageRobustnessFeaturesEXT image_robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT};
+    if (!nnsdk::ini::on("sin_robustez_imagen")) {
+        bool ext = false;
+        for (const VkExtensionProperties& e : exts)
+            ext |= strcmp(e.extensionName, VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME) == 0;
+        if (ext) {  // the extension: the instance asks for Vulkan 1.1, so the core 1.3 feature alone is not ours
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &image_robust;
+            vkGetPhysicalDeviceFeatures2(c.gpu, &f2);
+            if (image_robust.robustImageAccess) {
+                image_robust.pNext = const_cast<void*>(dci.pNext);
+                dci.pNext = &image_robust;
+                device_ext.push_back(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
+            }
+        }
+        NVN_LOG("robustImageAccess: %s\n", image_robust.robustImageAccess ? "sí" : "no (el driver no lo tiene)");
+    }
     // gl_DrawID, gl_BaseVertex y gl_BaseInstance en los shaders traducidos (el DrawID de los multi-draw).
     VkPhysicalDeviceShaderDrawParametersFeatures draw_parameters{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
     {

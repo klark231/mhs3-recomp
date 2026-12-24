@@ -14530,11 +14530,21 @@ void Executor::draw(const cmd::Draw& in) {
                 // e3a79e37705e2fb5 / eecdb3e35bb13a3a loses the GPU on Qualcomm's driver and only runs when skipped.
                 if (frame_ == trace_frame_) {
                     for (const Resource& r : fs->shader.resources) {
+                        if (r.kind == Resource::StorageBuffer) {  // and each SSBO: its slot and the range it gets
+                            BufferRange range{};
+                            const bool found = pointer_storage(static_cast<int>(Stage::Fragment), r, range);
+                            NVN_LOG("F   saltado %s: ssbo c%u[0x%x]%s%s -> %#llx+%llu%s\n", hex, r.cbuf_index, r.cbuf_offset,
+                                    r.is_written ? " escrito" : "", r.is_handle ? " handle" : "",
+                                    static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size),
+                                    found ? "" : " (sin resolver: 256 bytes a cero)");
+                            continue;
+                        }
                         if (r.kind != Resource::Texture && r.kind != Resource::Image) continue;
                         Texture* t = nullptr;
                         TextureViewDesc v{};
                         Sampler* smp = nullptr;
                         if (r.kind == Resource::Texture && !r.set) resolve_texture(Stage::Fragment, r, t, v, smp);
+                        if (r.kind == Resource::Image) resolve_image(Stage::Fragment, *fs, r, t, v);
                         NVN_LOG("F   saltado %s: %s c%u[0x%x]%s tipo %u -> %s %dx%dx%d target %d formato 0x%x serial %llu\n", hex,
                                 r.kind == Resource::Image ? "imagen" : "textura", r.cbuf_index, r.cbuf_offset,
                                 r.is_integer ? " entera" : "", static_cast<unsigned>(r.texture_type), t ? "textura" : "nada",
