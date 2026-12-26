@@ -6069,7 +6069,18 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
     }
     const auto now = std::chrono::steady_clock::now();
     const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-    const VkResult r = left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left) : vkGetFenceStatus(vk()->device, fence);
+    // With breadcrumbs, report a hang from the game's own wait too: wait_slot only does it once the slot is reused,
+    // which never happens when the game stops submitting while it waits here.
+    constexpr uint64_t kReportAfter = 10'000'000'000ull;
+    const bool watch = crumbs_on_ && left > kReportAfter;
+    VkResult r = left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, watch ? kReportAfter : left)
+                      : vkGetFenceStatus(vk()->device, fence);
+    if (watch && r == VK_TIMEOUT) {
+        NVN_LOG("migas: the game has waited 10 s for submit %llu\n", static_cast<unsigned long long>(submit));
+        crumb_report();
+        r = vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left - kReportAfter);
+    }
+    if (crumbs_on_ && r == VK_ERROR_DEVICE_LOST) crumb_report();
     {
         std::lock_guard lock(fence_mutex_);
         if (r == VK_SUCCESS) note_completed(submit);
