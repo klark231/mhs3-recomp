@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -1156,6 +1159,12 @@ int nvnSyncWait(const void* sync, uint64_t timeout_ns) {
             if (told.fetch_add(1) < 8)
                 NVN_LOG("nvnSyncWait: el envío %llu no acabó en %.0f s (traducciones y pipelines); se espera más (%d)\n",
                         static_cast<unsigned long long>(submit), timeout_ns / 1e9, extra + 1);
+            // Ask the watchdog for every thread's backtrace (<data>/hilos), twice 15 s apart, to see where
+            // NvnSubmit is stuck and whether it moves.
+            if (extra < 2) {
+                if (const char* data = getenv("NIER_DATA"))
+                    if (FILE* f = fopen((std::string(data) + "/hilos").c_str(), "w")) fclose(f);
+            }
             ok = wait(submit, 15'000'000'000ull);
         }
     }
