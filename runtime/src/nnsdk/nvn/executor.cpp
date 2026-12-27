@@ -336,7 +336,7 @@ struct VariantIndex<T, std::variant<Ts...>> {
 };
 template <typename T>
 constexpr size_t kCommandIndex = VariantIndex<T, Command>::value;
-static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::PushConstants> == std::variant_size_v<Command> - 1);
+static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::MeshProbe> == std::variant_size_v<Command> - 1);
 
 // Mismos targets con las mismas vistas (lo que hay más allá de count no cuenta).
 bool same_targets(const cmd::SetRenderTargets& a, const cmd::SetRenderTargets& b) {
@@ -1720,6 +1720,14 @@ private:
     void finish();
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
+    void mesh_probe(uint64_t indirect);
+    static constexpr uint32_t kMeshSamples = 32;
+    VkBuffer mesh_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory mesh_memory_ = VK_NULL_HANDLE;
+    const uint32_t* mesh_map_ = nullptr;  // kMeshSamples * 4 words
+    uint32_t mesh_probes_ = 0;
+    uint64_t mesh_address_[kMeshSamples] = {};
+    bool mesh_gpu_[kMeshSamples] = {};
     void clear_color(const cmd::ClearColor& c);
     void clear_depth_stencil(const cmd::ClearDepthStencil& c);
     void clear_texture(const cmd::ClearTexture& c);
@@ -4367,7 +4375,7 @@ constexpr const char* kCommandNames[] = {
     "BindVertexStreams", "SetPools", "Stencil", "Draw", "Dispatch", "CopyBuffer", "CopyTexture", "CopyBufferToTexture",
     "Barrier", "ReportCounter", "BlendColor", "RenderEnable", "ReportValue", "ClearBuffer", "BindImage", "ClearTexture",
     "UpdateBuffer", "PrimitiveRestart", "CopyTextureToBuffer", "Downsample", "Event", "SampleMask", "FenceSync",
-    "TransformFeedback", "AlphaRef", "PolygonOffset", "PushConstants"};
+    "TransformFeedback", "AlphaRef", "PolygonOffset", "PushConstants", "MeshProbe"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<Command>);
 
 bool Executor::init() {
@@ -6605,6 +6613,8 @@ void Executor::apply(const Command& c) {
                                                                    : st_.stencil_value_mask;
                 if (v.faces & 1) target[0] = v.value;
                 if (v.faces & 2) target[1] = v.value;
+            } else if constexpr (std::is_same_v<T, cmd::MeshProbe>) {
+                mesh_probe(v.indirect);
             } else if constexpr (std::is_same_v<T, cmd::Draw>) {
                 const auto t0 = prof_now();
                 draw(v);
@@ -9572,6 +9582,56 @@ bool Executor::ensure_render_pass(bool full_area) {
                 area.extent.height, a.c_str());
     }
     return true;
+}
+
+// Mesh shader probe: the first kMeshSamples mesh draws' arguments, from the GPU's copy when a compute wrote them, and
+// printed 512 mesh draws later (by then that work has finished).
+void Executor::mesh_probe(uint64_t indirect) {
+    const uint32_t n = mesh_probes_++;
+    if (n == 512 && mesh_map_) {
+        for (uint32_t k = 0; k < kMeshSamples; k++) {
+            const uint32_t* a = mesh_map_ + k * 4;
+            NVN_LOG("[mesh] args %u at %#llx (%s): %u %u %u %u\n", k, static_cast<unsigned long long>(mesh_address_[k]),
+                    mesh_gpu_[k] ? "GPU" : "CPU", a[0], a[1], a[2], a[3]);
+        }
+    }
+    if (n >= kMeshSamples) return;
+    const VkContext* c = vk();
+    if (!mesh_buffer_) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = kMeshSamples * 16;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &mesh_buffer_) != VK_SUCCESS) return;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, mesh_buffer_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex =
+            find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        if (vkAllocateMemory(c->device, &ai, nullptr, &mesh_memory_) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, mesh_buffer_, mesh_memory_, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, mesh_memory_, 0, bi.size, 0, &mapped) != VK_SUCCESS)
+            return;
+        mesh_map_ = static_cast<const uint32_t*>(mapped);
+    }
+    if (!mesh_map_) return;
+    mesh_address_[n] = indirect;
+    VkDeviceSize offset = 0;
+    const Overlay* o = find_overlay(indirect, 16, &offset);
+    mesh_gpu_[n] = o != nullptr;
+    end_render_pass();
+    full_barrier();
+    if (o) {
+        const VkBufferCopy region{offset, n * 16, 16};
+        vkCmdCopyBuffer(cmd_, o->buffer, mesh_buffer_, 1, &region);
+    } else {
+        uint32_t words[4] = {};
+        memcpy(words, reinterpret_cast<const void*>(indirect), sizeof words);
+        vkCmdUpdateBuffer(cmd_, mesh_buffer_, n * 16, sizeof words, words);
+    }
+    full_barrier();
+    note_gpu_work();
 }
 
 void Executor::end_render_pass() {

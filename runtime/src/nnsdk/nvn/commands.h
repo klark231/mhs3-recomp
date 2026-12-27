@@ -319,6 +319,11 @@ struct TransformFeedback {
     uint64_t control = 0;  // Begin/End/Pause/Resume/Draw: el buffer de control del juego (dónde va la cuenta)
 };
 
+// Mesh shader probe: read back the arguments of a DrawMeshTasksIndirect as the GPU sees them.
+struct MeshProbe {
+    uint64_t indirect;
+};
+
 }  // namespace cmd
 
 using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearDepthStencil, cmd::Viewport,
@@ -331,7 +336,7 @@ using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearD
                              cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::BindImage, cmd::ClearTexture,
                              cmd::UpdateBuffer, cmd::PrimitiveRestart, cmd::CopyTextureToBuffer, cmd::Downsample,
                              cmd::Event, cmd::SampleMask, cmd::FenceSync, cmd::TransformFeedback, cmd::AlphaRef,
-                             cmd::PolygonOffset, cmd::PushConstants>;
+                             cmd::PolygonOffset, cmd::PushConstants, cmd::MeshProbe>;
 
 // Las listas se reciclan (cmdbuf.cpp) y vaciarlas no recorre sus ~35k comandos: que siga siendo así.
 static_assert(std::is_trivially_destructible_v<Command> && std::is_trivially_copyable_v<Command>);

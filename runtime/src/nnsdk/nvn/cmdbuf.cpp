@@ -949,9 +949,10 @@ void nvnCommandBufferDrawElementsIndirect(void* cmd, int primitive, int type, ui
 }
 // Not drawn yet (it was a silent stub): log which program each mesh draw uses and what it passes, which is what
 // drawing it needs. The first 64 calls, then one in 512.
-void nvnCommandBufferDrawMeshTasksIndirect(void*, uint64_t indirect, uint64_t x2, uint64_t x3) {
+void nvnCommandBufferDrawMeshTasksIndirect(void* cmd, uint64_t indirect, uint64_t x2, uint64_t x3) {
     static std::atomic<uint64_t> calls{0};
     const uint64_t n = ++calls;
+    if (indirect) record(cmd, cmd::MeshProbe{indirect});
     if (n > 64 && n % 512) return;
     uint32_t args[4] = {};
     iovec local{args, sizeof args}, remote{reinterpret_cast<void*>(indirect), sizeof args};
