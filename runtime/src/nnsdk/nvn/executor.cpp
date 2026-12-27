@@ -1731,6 +1731,28 @@ private:
     };
     std::vector<Region> regions_;
     void add_region(uint64_t pointer);
+    // Culling steps probe: 256 bytes of every buffer of the culling shaders after one dispatch of each, in order.
+    struct StepBuffer {
+        uint64_t address, size;
+        uint32_t cbuf, offset;
+        bool written;
+    };
+    struct StepSample {
+        uint64_t print;
+        StepBuffer buffer;
+        uint32_t x, y, z;
+        bool gpu;
+    };
+    static constexpr uint32_t kStepSlots = 160;
+    VkBuffer step_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory step_memory_ = VK_NULL_HANDLE;
+    const uint32_t* step_map_ = nullptr;
+    std::vector<StepSample> steps_;
+    std::vector<uint64_t> steps_done_;
+    uint32_t steps_at_ = 0;  // mesh draws seen when the last sample was taken
+    bool steps_printed_ = false;
+    void sample_step(uint64_t print, const std::vector<StepBuffer>& buffers, uint32_t x, uint32_t y, uint32_t z);
+    void print_steps();
     // Who writes the mesh draws' arguments: their addresses, what was already logged, and the compute shaders found.
     void mesh_writer(const char* what, uint64_t print, uint64_t address, uint64_t size);
     std::vector<uint64_t> mesh_targets_, mesh_writers_;
@@ -9659,6 +9681,80 @@ void Executor::add_region(uint64_t pointer) {
     regions_.push_back(r);
     NVN_LOG("[mesh] region %zu: %#llx+%llu\n", regions_.size(), static_cast<unsigned long long>(r.start),
             static_cast<unsigned long long>(r.size));
+}
+
+void Executor::sample_step(uint64_t print, const std::vector<StepBuffer>& buffers, uint32_t x, uint32_t y, uint32_t z) {
+    // The shaders the earlier trace found writing the mesh draw arguments, and the ones run with them.
+    static constexpr uint64_t kCulling[] = {0xe8cc7afd8c26aba5, 0x44facb125436a61e, 0x3a95908b8cd88045, 0x8bc8e2290ac6c830,
+                                            0x1032040dc636c575, 0x7cfcf07fc03e1a57, 0xfe96b65968db2581, 0xa5c854559d292e48,
+                                            0x7fe5d4b04f9c9fab, 0xb81411b4d27f3ca7};
+    print_steps();
+    if (mesh_probes_ < 1024) return;  // once the scene has settled
+    if (std::find(std::begin(kCulling), std::end(kCulling), print) == std::end(kCulling)) return;
+    if (std::count(steps_done_.begin(), steps_done_.end(), print) >= 2) return;
+    const VkContext* c = vk();
+    if (!step_buffer_) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = kStepSlots * 256;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &step_buffer_) != VK_SUCCESS) return;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, step_buffer_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex =
+            find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        if (vkAllocateMemory(c->device, &ai, nullptr, &step_memory_) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, step_buffer_, step_memory_, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, step_memory_, 0, bi.size, 0, &mapped) != VK_SUCCESS)
+            return;
+        step_map_ = static_cast<const uint32_t*>(mapped);
+    }
+    if (!step_map_) return;
+    steps_done_.push_back(print);
+    steps_at_ = mesh_probes_;
+    end_render_pass();
+    full_barrier();
+    for (const StepBuffer& b : buffers) {
+        if (steps_.size() >= kStepSlots) break;
+        const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(b.size, 256)) & ~3u;
+        if (!bytes) continue;
+        VkDeviceSize offset = 0;
+        const Overlay* o = find_overlay(b.address, bytes, &offset);
+        const VkDeviceSize at = steps_.size() * 256;
+        vkCmdFillBuffer(cmd_, step_buffer_, at, 256, 0);
+        full_barrier();
+        if (o) {
+            const VkBufferCopy region{offset, at, bytes};
+            vkCmdCopyBuffer(cmd_, o->buffer, step_buffer_, 1, &region);
+        } else {
+            uint32_t words[64] = {};
+            memcpy(words, reinterpret_cast<const void*>(b.address), bytes);
+            vkCmdUpdateBuffer(cmd_, step_buffer_, at, bytes, words);
+        }
+        steps_.push_back({print, b, x, y, z, o != nullptr});
+    }
+    full_barrier();
+    note_gpu_work();
+}
+
+// Printed 512 mesh draws after the last sample, when that work has finished.
+void Executor::print_steps() {
+    if (steps_printed_ || steps_.empty() || !step_map_ || mesh_probes_ < steps_at_ + 512) return;
+    steps_printed_ = true;
+    for (size_t k = 0; k < steps_.size(); k++) {
+        const StepSample& t = steps_[k];
+        const uint32_t* w = step_map_ + k * 64;
+        const uint32_t words = static_cast<uint32_t>(std::min<uint64_t>(t.buffer.size, 256)) / 4;
+        uint32_t nonzero = 0;
+        for (uint32_t i = 0; i < words; i++) nonzero += w[i] != 0;
+        NVN_LOG("[step] %zu %016llx %u %u %u %s c%u[0x%x] %#llx+%llu %s: %u/%u nonzero, %x %x %x %x %x %x\n", k,
+                static_cast<unsigned long long>(t.print), t.x, t.y, t.z, t.buffer.written ? "W" : "R", t.buffer.cbuf,
+                t.buffer.offset, static_cast<unsigned long long>(t.buffer.address),
+                static_cast<unsigned long long>(t.buffer.size), t.gpu ? "GPU" : "CPU", nonzero, words, w[0], w[1], w[2],
+                w[3], w[4], w[5]);
+    }
 }
 
 // Mesh shader probe: the first kMeshSamples mesh draws' arguments, from the GPU's copy when a compute wrote them, and
@@ -18306,6 +18402,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(limits.minStorageBufferOffsetAlignment, 16);
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (leer_tras_dispatch): overlays a leer
     std::vector<ReadInput> read_inputs;
+    std::vector<StepBuffer> step_buffers;
     uint32_t table[64 * 8] = {};  // nvnshader::kTableBank, bound after the other buffers
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
@@ -18362,6 +18459,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                    pointer_storage(S, r, range) && !r.is_written) {
             note_read(5, range.address, range.size);
         }
+        if (r.kind == Resource::StorageBuffer && r.cbuf_index != nvnshader::kTableBank && range.address && range.size)
+            step_buffers.push_back({range.address, range.size, r.cbuf_index, r.cbuf_offset, r.is_written});
         // Pointers at the start of what this dispatch reads: their memory goes in the table.
         if (r.kind == Resource::StorageBuffer && !r.is_written && r.cbuf_index != nvnshader::kTableBank &&
             range.address && !(range.address & 7)) {
@@ -18543,6 +18642,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         for (const Writeback& w : writebacks) memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
         begin();
     }
+    sample_step(cs->print, step_buffers, x, y, z);
     if (!read_ranges.empty()) read_after_dispatch(*cs, x, y, z, read_ranges, read_inputs);  // DEPURACIÓN
 }
 
