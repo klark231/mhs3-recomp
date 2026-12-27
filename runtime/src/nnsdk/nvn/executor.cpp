@@ -9587,8 +9587,10 @@ bool Executor::ensure_render_pass(bool full_area) {
 // Mesh shader probe: the first kMeshSamples mesh draws' arguments, from the GPU's copy when a compute wrote them, and
 // printed 512 mesh draws later (by then that work has finished).
 void Executor::mesh_probe(uint64_t indirect) {
-    const uint32_t n = mesh_probes_++;
+    // A round every 1024 mesh draws, so the values also cover the scene once it has settled.
+    const uint32_t total = mesh_probes_++, n = total % 1024;
     if (n == 512 && mesh_map_) {
+        NVN_LOG("[mesh] round at mesh draw %u\n", total);
         for (uint32_t k = 0; k < kMeshSamples; k++) {
             const uint32_t* a = mesh_map_ + k * 4;
             NVN_LOG("[mesh] args %u at %#llx (%s): %u %u %u %u\n", k, static_cast<unsigned long long>(mesh_address_[k]),
