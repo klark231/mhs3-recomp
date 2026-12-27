@@ -18252,8 +18252,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     std::vector<ReadInput> read_inputs;
     // Memory window for loads through pointers (nvnshader::kWindow*Bank, bound after every other buffer): it starts
     // at the lowest pointer found at the start of the buffers this dispatch reads.
-    uint64_t window = 0;
-    uint32_t window_base[4] = {};
+    uint64_t window = 0, window_end = 0, highest = 0;
+    uint32_t window_base[4] = {}, pointers = 0;
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
@@ -18263,12 +18263,14 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             src = window_base;
             range.size = sizeof window_base;
         } else if (r.cbuf_index == nvnshader::kWindowDataBank) {
-            if (window)
-                range = {window, std::min<uint64_t>(nvn::buffer_end(window) - window, kStagingChunk)};
-            static int logged = 0;
-            if (nvn::first_times(logged, 24))
-                NVN_LOG("[mesh] window %016llx: %#llx+%llu\n", static_cast<unsigned long long>(cs->print),
-                        static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size));
+            if (window) range = {window, std::min<uint64_t>(window_end - window, kStagingChunk)};
+            static std::vector<uint64_t> logged;  // once per shader
+            if (logged.size() < 200 && std::find(logged.begin(), logged.end(), cs->print) == logged.end()) {
+                logged.push_back(cs->print);
+                NVN_LOG("[mesh] window %016llx: %#llx+%llu (%u pointers seen, highest %#llx)\n",
+                        static_cast<unsigned long long>(cs->print), static_cast<unsigned long long>(range.address),
+                        static_cast<unsigned long long>(range.size), pointers, static_cast<unsigned long long>(highest));
+            }
         } else if (r.kind == Resource::UniformBuffer) {
             if (r.cbuf_index == kComputeDriverBank || (r.cbuf_index == kTextureHandleBank && compute_c2)) {
                 src = driver;
@@ -18310,9 +18312,20 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             const auto* words = reinterpret_cast<const uint64_t*>(range.address);
             for (size_t i = 0; i < std::min<size_t>(range.size / 8, 32); i++) {
                 const uint64_t v = words[i];
-                if ((v & 3) || v < 0x100000 || !nvn::buffer_end(v)) continue;
+                if ((v & 3) || v < 0x1000000000ull || v >= 0x10000000000ull) continue;
                 const uint64_t start = v & ~uint64_t{255};
-                if (nvn::buffer_end(start) && (!window || start < window)) window = start;
+                uint64_t end = nvn::buffer_end(start);
+                // Not inside an nvnBuffer (memory the game only reaches by address): take what can be read, to 1 MB.
+                for (uint64_t at = start; !nvn::buffer_end(start) && at < start + (1 << 20); at += 4096) {
+                    char byte;
+                    iovec local{&byte, 1}, remote{reinterpret_cast<void*>(at + 4095), 1};
+                    if (syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) != 1) break;
+                    end = at + 4096;
+                }
+                if (!end) continue;
+                pointers++;
+                highest = std::max(highest, v);
+                if (!window || start < window) window = start, window_end = end;
             }
         }
         if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
