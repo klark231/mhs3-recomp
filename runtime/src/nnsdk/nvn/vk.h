@@ -34,6 +34,7 @@ struct VkContext {
     // VK_KHR_sampler_mirror_clamp_to_edge activa: VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE es válido (los wraps
     // MIRROR_CLAMP, MIRROR_CLAMP_TO_EDGE y MIRROR_CLAMP_TO_BORDER de NVN). Sin ella se aproximan con CLAMP_TO_EDGE.
     bool mirror_clamp_to_edge = false;
+    bool buffer_address = false;  // VK_KHR_buffer_device_address: pointer tables for compute
     // logicOp (feature del núcleo): las operaciones lógicas de nvnColorStateSetLogicOp (Xenoblade: OR en las máscaras de
     // luces por píxel, RG32UI). Sin ella las pipelines salen sin operación lógica, como antes.
     bool logic_op = false;

@@ -64,9 +64,9 @@ constexpr uint32_t kBindlessPerStage = 16;  // bindings del set 1 por etapa: eta
 // Por draw lee de c0, en kXfbParams: vértices por instancia, stride efectivo (0 = no capturar: todo cae en los primeros
 // bytes) y desplazamiento en bytes dentro del buffer de captura. El índice capturado es instancia · vértices + vértice.
 constexpr uint32_t kXfbBank = 0x7e;
-// Compute loads through pointers kept in memory: two storage buffers the executor binds, the window's start address
-// (low word) and the game memory from there.
-constexpr uint32_t kWindowBaseBank = 0x7b, kWindowDataBank = 0x7c;
+// Compute loads through pointers kept in memory: the executor's table of game memory regions and their device
+// addresses (also written as 0x7a in the SPIR-V backend).
+constexpr uint32_t kTableBank = 0x7a;
 constexpr uint32_t kXfbParams = 0x6e0;
 // Captura desde un geometry shader (Options::xfb_gs_capture): cuántos vértices lleva el buffer está en la GPU (el GS
 // puede emitir 0 o varios por entrada), en un contador de 4 bytes con este banco ficticio (el ejecutor lo enlaza a un

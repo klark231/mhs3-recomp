@@ -1,0 +1,59 @@
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1020,12 +1020,56 @@
+             AddLabel(else_label);
+         }
+     }};
++    // Pointers loaded from memory match no declared buffer. For those, the runtime's region table (the descriptor
++    // with cbuf_index 0x7a; 64 entries of 8 words: start lo, start hi, end lo, -, device address lo, hi, -, -).
++    size_t table{info.storage_buffers_descriptors.size()};
++    for (size_t index = 0; index < info.storage_buffers_descriptors.size(); ++index) {
++        if (info.storage_buffers_descriptors[index].cbuf_index == 0x7a) table = index;
++    }
++    const bool has_table{!wide && table < info.storage_buffers_descriptors.size()};
++    Id device_pointer{};
++    if (has_table) {
++        AddExtension("SPV_KHR_physical_storage_buffer");
++        AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
++        SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
++        device_pointer = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
++    }
++    const auto read_through_table{[&](Id addr) {
++        const Id lo{OpCompositeExtract(U32[1], addr, 0u)};
++        const Id hi{OpCompositeExtract(U32[1], addr, 1u)};
++        const Id element{storage_types.U32.element};
++        const auto word{[&](u32 n) {
++            return OpLoad(U32[1], OpAccessChain(element, ssbos[table].U32, zero, Const(n)));
++        }};
++        Id found{false_value}, dev_lo{zero}, dev_hi{zero};
++        for (u32 entry = 0; entry < 64; ++entry) {
++            const u32 at{entry * 8};
++            const Id start{word(at)};
++            const Id hit{OpLogicalAnd(U1, OpIEqual(U1, hi, word(at + 1)),
++                OpLogicalAnd(U1, OpUGreaterThanEqual(U1, lo, start), OpULessThan(U1, lo, word(at + 2))))};
++            const Id base{word(at + 4)};
++            const Id moved{OpIAdd(U32[1], base, OpISub(U32[1], lo, start))};
++            const Id carry{OpSelect(U32[1], OpULessThan(U1, moved, base), Const(1u), zero)};
++            found = OpLogicalOr(U1, found, hit);
++            dev_lo = OpSelect(U32[1], hit, moved, dev_lo);
++            dev_hi = OpSelect(U32[1], hit, OpIAdd(U32[1], word(at + 5), carry), dev_hi);
++        }
++        const Id yes{OpLabel()};
++        const Id no{OpLabel()};
++        OpSelectionMerge(no, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(found, yes, no);
++        AddLabel(yes);
++        const Id pointer{OpBitcast(device_pointer, OpCompositeConstruct(U32[2], dev_lo, dev_hi))};
++        OpReturnValue(OpLoad(U32[1], pointer, spv::MemoryAccessMask::Aligned, 4u));
++        AddLabel(no);
++    }};
+     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
+         const Id function_type{TypeFunction(type, addr_type)};
+         const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone, function_type)};
+         const Id addr{OpFunctionParameter(addr_type)};
+         define_body(ssbo_member, addr, element_pointer, shift,
+                     [&](Id ssbo_pointer) { OpReturnValue(OpLoad(type, ssbo_pointer)); });
++        if (has_table && type.value == U32[1].value) read_through_table(addr);
+         OpReturnValue(ConstantNull(type));
+         OpFunctionEnd();
+         return func_id;

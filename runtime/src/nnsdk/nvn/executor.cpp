@@ -1721,6 +1721,16 @@ private:
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
     void mesh_probe(uint64_t indirect);
+    // Pointer table (nvnshader::kTableBank): host copies, with a device address, of the memory compute shaders reach
+    // through pointers. Only what the CPU wrote is in them.
+    struct Region {
+        uint64_t start = 0, size = 0, address = 0, copied = ~0ull;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* map = nullptr;
+    };
+    std::vector<Region> regions_;
+    void add_region(uint64_t pointer);
     // Who writes the mesh draws' arguments: their addresses, what was already logged, and the compute shaders found.
     void mesh_writer(const char* what, uint64_t print, uint64_t address, uint64_t size);
     std::vector<uint64_t> mesh_targets_, mesh_writers_;
@@ -9603,6 +9613,52 @@ void Executor::mesh_writer(const char* what, uint64_t print, uint64_t address, u
         if (print && std::find(mesh_writers_.begin(), mesh_writers_.end(), print) == mesh_writers_.end())
             mesh_writers_.push_back(print);
     }
+}
+
+void Executor::add_region(uint64_t pointer) {
+    if (!vk()->buffer_address || (pointer & 3) || pointer < 0x1000000000ull || pointer >= 0x10000000000ull) return;
+    for (const Region& r : regions_)
+        if (pointer >= r.start && pointer < r.start + r.size) return;
+    if (regions_.size() >= 64) return;
+    Region r;
+    r.start = pointer & ~uint64_t{0xffff};
+    // As far as can be read, to 1 MB; from the pointer's own page if the 64 KB below it can't.
+    const auto readable = [](uint64_t at) {
+        char byte;
+        iovec local{&byte, 1}, remote{reinterpret_cast<void*>(at), 1};
+        return syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == 1;
+    };
+    if (!readable(r.start)) r.start = pointer & ~uint64_t{0xfff};
+    while (r.size < (1u << 20) && readable(r.start + r.size) && ((r.start + r.size) >> 32) == (r.start >> 32))
+        r.size += 4096;
+    if (pointer >= r.start + r.size) return;
+    const VkContext* c = vk();
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = r.size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR;
+    if (vkCreateBuffer(c->device, &bi, nullptr, &r.buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, r.buffer, &req);
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &flags;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex =
+        find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (vkAllocateMemory(c->device, &ai, nullptr, &r.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(c->device, r.buffer, r.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(c->device, r.memory, 0, r.size, 0, &r.map) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, r.buffer, nullptr);
+        vkFreeMemory(c->device, r.memory, nullptr);
+        return;
+    }
+    VkBufferDeviceAddressInfoKHR info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR};
+    info.buffer = r.buffer;
+    r.address = vkGetBufferDeviceAddressKHR(c->device, &info);
+    regions_.push_back(r);
+    NVN_LOG("[mesh] region %zu: %#llx+%llu\n", regions_.size(), static_cast<unsigned long long>(r.start),
+            static_cast<unsigned long long>(r.size));
 }
 
 // Mesh shader probe: the first kMeshSamples mesh draws' arguments, from the GPU's copy when a compute wrote them, and
@@ -18250,27 +18306,26 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(limits.minStorageBufferOffsetAlignment, 16);
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (leer_tras_dispatch): overlays a leer
     std::vector<ReadInput> read_inputs;
-    // Memory window for loads through pointers (nvnshader::kWindow*Bank, bound after every other buffer): it starts
-    // at the lowest pointer found at the start of the buffers this dispatch reads.
-    uint64_t window = 0, window_end = 0, highest = 0;
-    uint32_t window_base[4] = {}, pointers = 0;
+    uint32_t table[64 * 8] = {};  // nvnshader::kTableBank, bound after the other buffers
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
         const void* src = nullptr;
-        if (r.cbuf_index == nvnshader::kWindowBaseBank) {
-            window_base[0] = static_cast<uint32_t>(window);
-            src = window_base;
-            range.size = sizeof window_base;
-        } else if (r.cbuf_index == nvnshader::kWindowDataBank) {
-            if (window) range = {window, std::min<uint64_t>(window_end - window, kStagingChunk)};
-            static std::vector<uint64_t> logged;  // once per shader
-            if (logged.size() < 200 && std::find(logged.begin(), logged.end(), cs->print) == logged.end()) {
-                logged.push_back(cs->print);
-                NVN_LOG("[mesh] window %016llx: %#llx+%llu (%u pointers seen, highest %#llx)\n",
-                        static_cast<unsigned long long>(cs->print), static_cast<unsigned long long>(range.address),
-                        static_cast<unsigned long long>(range.size), pointers, static_cast<unsigned long long>(highest));
+        if (r.cbuf_index == nvnshader::kTableBank) {
+            for (size_t k = 0; k < regions_.size(); k++) {
+                Region& g = regions_[k];
+                if (g.copied != submit_index_) {  // once per submission
+                    memcpy(g.map, reinterpret_cast<const void*>(g.start), g.size);
+                    g.copied = submit_index_;
+                }
+                uint32_t* w = table + k * 8;
+                w[0] = static_cast<uint32_t>(g.start), w[1] = static_cast<uint32_t>(g.start >> 32);
+                w[2] = static_cast<uint32_t>(g.start + g.size);
+                if (!w[2]) w[2] = ~0u;
+                w[4] = static_cast<uint32_t>(g.address), w[5] = static_cast<uint32_t>(g.address >> 32);
             }
+            src = table;
+            range.size = sizeof table;
         } else if (r.kind == Resource::UniformBuffer) {
             if (r.cbuf_index == kComputeDriverBank || (r.cbuf_index == kTextureHandleBank && compute_c2)) {
                 src = driver;
@@ -18307,26 +18362,11 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                    pointer_storage(S, r, range) && !r.is_written) {
             note_read(5, range.address, range.size);
         }
-        if (r.kind == Resource::StorageBuffer && !r.is_written && r.cbuf_index != nvnshader::kWindowBaseBank &&
-            r.cbuf_index != nvnshader::kWindowDataBank && range.address && !(range.address & 7)) {
+        // Pointers at the start of what this dispatch reads: their memory goes in the table.
+        if (r.kind == Resource::StorageBuffer && !r.is_written && r.cbuf_index != nvnshader::kTableBank &&
+            range.address && !(range.address & 7)) {
             const auto* words = reinterpret_cast<const uint64_t*>(range.address);
-            for (size_t i = 0; i < std::min<size_t>(range.size / 8, 32); i++) {
-                const uint64_t v = words[i];
-                if ((v & 3) || v < 0x1000000000ull || v >= 0x10000000000ull) continue;
-                const uint64_t start = v & ~uint64_t{255};
-                uint64_t end = nvn::buffer_end(start);
-                // Not inside an nvnBuffer (memory the game only reaches by address): take what can be read, to 1 MB.
-                for (uint64_t at = start; !nvn::buffer_end(start) && at < start + (1 << 20); at += 4096) {
-                    char byte;
-                    iovec local{&byte, 1}, remote{reinterpret_cast<void*>(at + 4095), 1};
-                    if (syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) != 1) break;
-                    end = at + 4096;
-                }
-                if (!end) continue;
-                pointers++;
-                highest = std::max(highest, v);
-                if (!window || start < window) window = start, window_end = end;
-            }
+            for (size_t i = 0; i < std::min<size_t>(range.size / 8, 32); i++) add_region(words[i]);
         }
         if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
         VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256,

@@ -383,6 +383,20 @@ bool create(VkContext& c, bool system_driver) {
         device_ext.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
         c.mirror_clamp_to_edge = true;
     }
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+    if (has_ext(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &bda;
+        vkGetPhysicalDeviceFeatures2(c.gpu, &f2);
+        if (bda.bufferDeviceAddress) {
+            bda.bufferDeviceAddressCaptureReplay = bda.bufferDeviceAddressMultiDevice = VK_FALSE;
+            bda.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &bda;
+            device_ext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            c.buffer_address = true;
+        }
+    }
+    NVN_LOG("[mesh] bufferDeviceAddress: %d\n", c.buffer_address);
     NVN_LOG("shaderFloat16: %s\n", float16.shaderFloat16 ? "sí" : "no");
     dci.enabledExtensionCount = static_cast<uint32_t>(device_ext.size());
     dci.ppEnabledExtensionNames = device_ext.data();
@@ -392,6 +406,7 @@ bool create(VkContext& c, bool system_driver) {
         c.store_op_none = c.display_timing = c.push_descriptor = false;
         c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = c.mirror_clamp_to_edge = false;
         float16.shaderFloat16 = VK_FALSE;
+        c.buffer_address = false;
         draw_indirect_count = false;
         dci.pNext = nullptr;
         dci.enabledExtensionCount = 1;
