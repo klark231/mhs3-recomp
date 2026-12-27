@@ -18250,11 +18250,26 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(limits.minStorageBufferOffsetAlignment, 16);
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (leer_tras_dispatch): overlays a leer
     std::vector<ReadInput> read_inputs;
+    // Memory window for loads through pointers (nvnshader::kWindow*Bank, bound after every other buffer): it starts
+    // at the lowest pointer found at the start of the buffers this dispatch reads.
+    uint64_t window = 0;
+    uint32_t window_base[4] = {};
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
         const void* src = nullptr;
-        if (r.kind == Resource::UniformBuffer) {
+        if (r.cbuf_index == nvnshader::kWindowBaseBank) {
+            window_base[0] = static_cast<uint32_t>(window);
+            src = window_base;
+            range.size = sizeof window_base;
+        } else if (r.cbuf_index == nvnshader::kWindowDataBank) {
+            if (window)
+                range = {window, std::min<uint64_t>(nvn::buffer_end(window) - window, kStagingChunk)};
+            static int logged = 0;
+            if (nvn::first_times(logged, 24))
+                NVN_LOG("[mesh] window %016llx: %#llx+%llu\n", static_cast<unsigned long long>(cs->print),
+                        static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size));
+        } else if (r.kind == Resource::UniformBuffer) {
             if (r.cbuf_index == kComputeDriverBank || (r.cbuf_index == kTextureHandleBank && compute_c2)) {
                 src = driver;
                 range.size = sizeof driver;
@@ -18289,6 +18304,16 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         } else if (r.kind == Resource::StorageBuffer && r.cbuf_index != kComputeDriverBank &&
                    pointer_storage(S, r, range) && !r.is_written) {
             note_read(5, range.address, range.size);
+        }
+        if (r.kind == Resource::StorageBuffer && !r.is_written && r.cbuf_index != nvnshader::kWindowBaseBank &&
+            r.cbuf_index != nvnshader::kWindowDataBank && range.address && !(range.address & 7)) {
+            const auto* words = reinterpret_cast<const uint64_t*>(range.address);
+            for (size_t i = 0; i < std::min<size_t>(range.size / 8, 32); i++) {
+                const uint64_t v = words[i];
+                if ((v & 3) || v < 0x100000 || !nvn::buffer_end(v)) continue;
+                const uint64_t start = v & ~uint64_t{255};
+                if (nvn::buffer_end(start) && (!window || start < window)) window = start;
+            }
         }
         if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
         VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256,

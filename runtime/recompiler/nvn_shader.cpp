@@ -552,6 +552,33 @@ bool eval_invocation(const Shader::IR::Value& value, const uint32_t lid[3], uint
     }
 }
 
+// Loads the translator couldn't tie to a buffer (pointers loaded from memory) read zero in the SPIR-V fallback:
+// send them to the runtime's memory window. Returns the loads moved.
+int pointer_loads_to_window(Shader::IR::Program& program) {
+    namespace IR = Shader::IR;
+    using IR::Opcode;
+    Shader::Info& info = program.info;
+    const uint32_t base_binding = static_cast<uint32_t>(info.storage_buffers_descriptors.size());
+    int moved = 0;
+    for (IR::Block* block : program.blocks)
+        for (auto it = block->begin(); it != block->end(); ++it) {
+            if (it->GetOpcode() != Opcode::LoadGlobal32) continue;
+            IR::IREmitter ir{*block, it};
+            const IR::U32 low{ir.CompositeExtract(it->Arg(0), 0)};
+            const auto base = block->PrependNewInst(it, Opcode::LoadStorage32, {IR::Value{base_binding}, IR::Value{0U}});
+            const IR::U32 offset{ir.ISub(low, IR::U32{IR::Value{&*base}})};
+            const auto load = block->PrependNewInst(it, Opcode::LoadStorage32, {IR::Value{base_binding + 1}, offset});
+            it->ReplaceUsesWith(IR::Value{&*load});
+            ++moved;
+        }
+    if (moved) {
+        info.storage_buffers_descriptors.push_back({kWindowBaseBank, 0, 1, false});
+        info.storage_buffers_descriptors.push_back({kWindowDataBank, 0, 1, false});
+        info.used_storage_buffer_types |= IR::Type::U32;
+    }
+    return moved;
+}
+
 // Memoria compartida que en realidad es privada de cada invocación: el compilador de NVN derrama registros a la memoria
 // compartida (STS/LDS en tid·28 + k en el skinning de la cara de MH Rise, 793657b4f1e65631: el índice del 4.º hueso y
 // las componentes que no le caben en registros). Si todos los accesos son base(invocación) + k, con la misma base para
@@ -1062,6 +1089,7 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         // Solo con las imágenes enteras: con sin_imagenes_enteras la imagen sigue float y el OpImageTexelPointer de Eden
         // (image_u32) no valdría con ella (SPIR-V no válido en vez de "no se pudo traducir"): como antes, sin traducir.
         if (options.integer_images) fix_image_atomic_index(program);
+        if (options.nvn2_control && options.nvn2_control[0x56] == 5) pointer_loads_to_window(program);
         if (options.shared_to_local) out.shared_to_local = shared_to_local(program, env.WorkgroupSize());
         const uint32_t xfb_stride = out.stage == Stage::Vertex ? add_xfb_capture(program, options.xfb_capture_always)
                                     : out.stage == Stage::Geometry && options.xfb_gs_capture ? add_xfb_capture_gs(program)
