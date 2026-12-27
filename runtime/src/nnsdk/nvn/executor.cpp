@@ -1721,6 +1721,10 @@ private:
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
     void mesh_probe(uint64_t indirect);
+    // Who writes the mesh draws' arguments: their addresses, what was already logged, and the compute shaders found.
+    void mesh_writer(const char* what, uint64_t print, uint64_t address, uint64_t size);
+    std::vector<uint64_t> mesh_targets_, mesh_writers_;
+    std::vector<std::pair<uint64_t, uint64_t>> mesh_logged_;
     static constexpr uint32_t kMeshSamples = 32;
     VkBuffer mesh_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory mesh_memory_ = VK_NULL_HANDLE;
@@ -6647,6 +6651,7 @@ void Executor::apply(const Command& c) {
                 }
                 st_.render_enabled = v.enable;
             } else if constexpr (std::is_same_v<T, cmd::ClearBuffer>) {
+                mesh_writer("ClearBuffer", 0, v.address, v.size);
                 // Como CopyBuffer: memoria del juego, se rellena al ejecutar. Si el rango vive entero en un overlay,
                 // el relleno va también a él (patch_overlay); si no, los overlays que lo tocan dejan de valer.
                 auto* p = reinterpret_cast<uint32_t*>(v.address);
@@ -6668,6 +6673,7 @@ void Executor::apply(const Command& c) {
                 copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
                 drop_bindless(v.address, v.size);
             } else if constexpr (std::is_same_v<T, cmd::UpdateBuffer>) {
+                mesh_writer("UpdateBuffer", 0, v.address, v.size);
                 if (!v.size || !v.data) return;  // MH Stories 3's GUI pair, not filled (queue.cpp: gui_staging_fill)
                 // UpdateUniformBuffer (las constantes de cada draw en MH Rise): como ClearBuffer, se escribe la memoria
                 // del juego al reproducir, en su sitio del orden. Lo que la GPU tuviera de ese rango deja de valer, y de
@@ -6718,6 +6724,7 @@ void Executor::apply(const Command& c) {
                             *reinterpret_cast<const uint32_t*>(v.address));
                 if (v.address) *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
             } else if constexpr (std::is_same_v<T, cmd::CopyBuffer>) {
+                mesh_writer("CopyBuffer", 0, v.dst, v.size);
                 if (frame_ == trace_frame_)
                     NVN_LOG("F CopyBuffer %#llx -> %#llx (%llu bytes)\n", (unsigned long long)v.src, (unsigned long long)v.dst,
                             (unsigned long long)v.size);
@@ -9584,11 +9591,27 @@ bool Executor::ensure_render_pass(bool full_area) {
     return true;
 }
 
+void Executor::mesh_writer(const char* what, uint64_t print, uint64_t address, uint64_t size) {
+    for (const uint64_t target : mesh_targets_) {
+        if (target < address || target - address >= size) continue;
+        const std::pair<uint64_t, uint64_t> key{print ? print : std::hash<std::string>{}(what), target};
+        if (mesh_logged_.size() >= 96 || std::find(mesh_logged_.begin(), mesh_logged_.end(), key) != mesh_logged_.end()) continue;
+        mesh_logged_.push_back(key);
+        NVN_LOG("[mesh] args %#llx written by %s %016llx: range %#llx+%llu\n", static_cast<unsigned long long>(target), what,
+                static_cast<unsigned long long>(print), static_cast<unsigned long long>(address),
+                static_cast<unsigned long long>(size));
+        if (print && std::find(mesh_writers_.begin(), mesh_writers_.end(), print) == mesh_writers_.end())
+            mesh_writers_.push_back(print);
+    }
+}
+
 // Mesh shader probe: the first kMeshSamples mesh draws' arguments, from the GPU's copy when a compute wrote them, and
 // printed 512 mesh draws later (by then that work has finished).
 void Executor::mesh_probe(uint64_t indirect) {
     // A round every 1024 mesh draws, so the values also cover the scene once it has settled.
     const uint32_t total = mesh_probes_++, n = total % 1024;
+    if (mesh_targets_.size() < 64 && std::find(mesh_targets_.begin(), mesh_targets_.end(), indirect) == mesh_targets_.end())
+        mesh_targets_.push_back(indirect);
     if (n == 512 && mesh_map_) {
         NVN_LOG("[mesh] round at mesh draw %u\n", total);
         for (uint32_t k = 0; k < kMeshSamples; k++) {
@@ -18285,6 +18308,20 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                     if (st.frame != frame_) st.prev_frame = st.frame, st.frame = frame_;
                     st.writes++;
                 }
+            }
+        }
+        if (r.kind == Resource::StorageBuffer && r.is_written) mesh_writer("compute", cs->print, range.address, range.size);
+        // Every buffer of a shader found to write them (from its next dispatch on), for a few dispatches.
+        if (std::find(mesh_writers_.begin(), mesh_writers_.end(), cs->print) != mesh_writers_.end()) {
+            static int logged = 0;
+            if (nvn::first_times(logged, 120)) {
+                uint32_t a[4] = {};
+                if (range.address && range.size >= sizeof a) memcpy(a, reinterpret_cast<const void*>(range.address), sizeof a);
+                NVN_LOG("[mesh] writer %016llx groups %u %u %u: %s c%u[0x%x] %#llx+%llu %s, memory %x %x %x %x\n",
+                        static_cast<unsigned long long>(cs->print), x, y, z,
+                        r.kind == Resource::StorageBuffer ? "ssbo" : "ubo", r.cbuf_index, r.cbuf_offset,
+                        static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size),
+                        r.is_written ? "written" : "read", a[0], a[1], a[2], a[3]);
             }
         }
         if (frame_ == trace_frame_ && r.kind == Resource::StorageBuffer) {  // DEPURACIÓN
