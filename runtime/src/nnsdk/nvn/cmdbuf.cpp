@@ -680,8 +680,11 @@ void nvnCommandBufferBindVertexStreamState(void* cmd, int count, const VertexStr
 
 // --- Programas, buffers, texturas ---
 
+// Mesh shader probe: the program last bound while recording on this thread.
+static thread_local const Program* t_bound_program = nullptr;
 void nvnCommandBufferBindProgram(void* cmd, const void* program, int stages) {
     Program* p = program ? find_program(program) : nullptr;
+    if (p) t_bound_program = p;
     if (p && !NVN_FLAG("sin_copia_shaders")) snapshot_program(*p);
     record(cmd, cmd::BindProgram{p, stages});
 }
@@ -943,6 +946,24 @@ void nvnCommandBufferDrawArraysIndirect(void* cmd, int primitive, uint64_t indir
 }
 void nvnCommandBufferDrawElementsIndirect(void* cmd, int primitive, int type, uint64_t indices, uint64_t indirect) {
     record(cmd, cmd::Draw{primitive, type, 0, 0, indices, 0, 0, 1, indirect});
+}
+// Not drawn yet (it was a silent stub): log which program each mesh draw uses and what it passes, which is what
+// drawing it needs. The first 64 calls, then one in 512.
+void nvnCommandBufferDrawMeshTasksIndirect(void*, uint64_t indirect, uint64_t x2, uint64_t x3) {
+    static std::atomic<uint64_t> calls{0};
+    const uint64_t n = ++calls;
+    if (n > 64 && n % 512) return;
+    uint32_t args[4] = {};
+    iovec local{args, sizeof args}, remote{reinterpret_cast<void*>(indirect), sizeof args};
+    const long read = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+    NVN_LOG("[mesh] draw %llu: indirect %#llx x2 %#llx x3 %#llx; memory (%ld bytes) %u %u %u %u\n",
+            static_cast<unsigned long long>(n), static_cast<unsigned long long>(indirect),
+            static_cast<unsigned long long>(x2), static_cast<unsigned long long>(x3), read, args[0], args[1], args[2], args[3]);
+    if (!t_bound_program) return;
+    for (const ProgramStage& s : t_bound_program->stages) {
+        const auto* c = static_cast<const uint8_t*>(s.control);
+        NVN_LOG("[mesh]   stage %d print %016llx\n", c ? c[0x56] : -1, static_cast<unsigned long long>(s.print));
+    }
 }
 // Multi-draw: hasta max_draws draws indirectos, cada uno a stride bytes del anterior, y su número en count. En MH Rise
 // los escribe el compute que descarta lo que no se ve (el mundo entero se dibuja así).
@@ -1407,6 +1428,7 @@ NVN_PROC(nvnCommandBufferBindMultisampleState);
 NVN_PROC(nvnCommandBufferBindVertexAttribState);
 NVN_PROC(nvnCommandBufferBindVertexStreamState);
 NVN_PROC(nvnCommandBufferBindProgram);
+NVN_PROC(nvnCommandBufferDrawMeshTasksIndirect);
 NVN_PROC(nvnCommandBufferBindVertexBuffers);
 NVN_PROC(nvnCommandBufferBindVertexBuffer);
 NVN_PROC(nvnCommandBufferBindUniformBuffers);
