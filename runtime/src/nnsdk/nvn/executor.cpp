@@ -103,7 +103,7 @@ constexpr int kMaxUniforms = 18, kMaxTextures = 32, kMaxStorage = 16, kMaxVertex
 // se reparten por orden (la de offset menor, la primera ranura enlazada…). resolve_image registra lo que decide.
 constexpr uint32_t kImageHandleBase = 0x128;
 constexpr uint64_t kPointerStorageMax = 4 << 20;  // pointer_storage: a buffer behind a raw pointer, at most this much
-constexpr VkDeviceSize kStagingChunk = 16 << 20;  // también lo más grande que cabe en una reserva
+constexpr VkDeviceSize kStagingChunk = 80 << 20;  // TEST: MH Stories 3 culling writes 16 and 64 MB buffers (was 16 MB)
 constexpr VkDeviceSize kFreeStagingBytes = 128 << 20;  // trozos de staging sueltos que se guardan para reutilizar
 // Un teléfono con poca RAM (menos de 5 GB en total, o <datos>/low_memory; Settings → Performance → Low memory; de MH
 // Rise): lo que se guarda por si acaso (los trozos de staging sueltos y los espejos de buffers), a la mitad.
