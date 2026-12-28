@@ -397,6 +397,28 @@ bool create(VkContext& c, bool system_driver) {
         }
     }
     NVN_LOG("[mesh] bufferDeviceAddress: %d\n", c.buffer_address);
+    // The game's compute shaders are written for the Switch's 32-thread warp; Turnip runs them at up to 128. Require the
+    // size closest to 32 that the driver allows.
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sized{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    if (has_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &sized;
+        vkGetPhysicalDeviceFeatures2(c.gpu, &f2);
+        VkPhysicalDeviceSubgroupSizeControlPropertiesEXT range{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &range;
+        vkGetPhysicalDeviceProperties2(c.gpu, &p2);
+        if (sized.subgroupSizeControl && (range.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+            c.compute_subgroup = std::min(std::max(32u, range.minSubgroupSize), range.maxSubgroupSize);
+            sized.computeFullSubgroups = VK_FALSE;
+            sized.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &sized;
+            device_ext.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        }
+        NVN_LOG("[mesh] subgroup size range %u-%u, compute pinned to %u\n", range.minSubgroupSize, range.maxSubgroupSize,
+                c.compute_subgroup);
+    }
     NVN_LOG("shaderFloat16: %s\n", float16.shaderFloat16 ? "sí" : "no");
     dci.enabledExtensionCount = static_cast<uint32_t>(device_ext.size());
     dci.ppEnabledExtensionNames = device_ext.data();
@@ -407,6 +429,7 @@ bool create(VkContext& c, bool system_driver) {
         c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = c.mirror_clamp_to_edge = false;
         float16.shaderFloat16 = VK_FALSE;
         c.buffer_address = false;
+        c.compute_subgroup = 0;
         draw_indirect_count = false;
         dci.pNext = nullptr;
         dci.enabledExtensionCount = 1;

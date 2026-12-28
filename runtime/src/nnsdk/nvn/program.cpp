@@ -321,6 +321,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(static_cast<uint32_t>(o.layer_chunk_base + 1) | o.layer_chunk_size << 16 | (o.layer_chunk_cull ? 1u << 30 : 0u) |
           (o.fetch_1d_is_texture ? 1u << 31 : 0u));
     h.u32(o.subgroup_size);
+    h.u32(o.compute_subgroup_size);
     h.u32(o.subgroup_stages);
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
@@ -470,6 +471,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     options.integer_images = !NVN_FLAG("sin_imagenes_enteras");
     if (nvn::VkContext* c = nvn::vk()) {
         options.subgroup_size = c->subgroup.subgroupSize;
+        options.compute_subgroup_size = c->compute_subgroup;
         options.subgroup_stages = c->subgroup.supportedStages;
         options.subgroup_operations = c->subgroup.supportedOperations;
         // Subgroups smaller than the Switch's warp of 32 (Mali Valhall/5th gen: 16; from MH Rise's port): Eden only

@@ -1256,8 +1256,10 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         profile.support_vote = usable;
         profile.support_shuffle_relative = (ops & kShuffleRelative) != 0;
         profile.support_quad_shuffles = (ops & kQuad) != 0;
-        profile.warp_size_potentially_larger_than_guest = options.subgroup_size > 32;
-        profile.max_subgroup_size = options.subgroup_size;
+        const uint32_t lanes = out.stage == Stage::Compute && options.compute_subgroup_size ? options.compute_subgroup_size
+                                                                                           : options.subgroup_size;
+        profile.warp_size_potentially_larger_than_guest = lanes > 32;
+        profile.max_subgroup_size = lanes;
         profile.has_broken_spirv_subgroup_shuffle = options.broken_subgroup_shuffle;
         profile.has_broken_spirv_unreachable = options.broken_unreachable;
         profile.has_broken_spirv_subgroup_mask_vector_extract_dynamic = options.broken_mask_extract;

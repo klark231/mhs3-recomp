@@ -103,7 +103,7 @@ constexpr int kMaxUniforms = 18, kMaxTextures = 32, kMaxStorage = 16, kMaxVertex
 // se reparten por orden (la de offset menor, la primera ranura enlazada…). resolve_image registra lo que decide.
 constexpr uint32_t kImageHandleBase = 0x128;
 constexpr uint64_t kPointerStorageMax = 4 << 20;  // pointer_storage: a buffer behind a raw pointer, at most this much
-constexpr VkDeviceSize kStagingChunk = 80 << 20;  // TEST: MH Stories 3 culling writes 16 and 64 MB buffers (was 16 MB)
+constexpr VkDeviceSize kStagingChunk = 16 << 20;
 constexpr VkDeviceSize kFreeStagingBytes = 128 << 20;  // trozos de staging sueltos que se guardan para reutilizar
 // Un teléfono con poca RAM (menos de 5 GB en total, o <datos>/low_memory; Settings → Performance → Low memory; de MH
 // Rise): lo que se guarda por si acaso (los trozos de staging sueltos y los espejos de buffers), a la mitad.
@@ -1742,8 +1742,11 @@ private:
         StepBuffer buffer;
         uint32_t x, y, z;
         bool gpu;
+        VkDeviceSize at, bytes;  // where its copy is in the readback buffer
     };
     static constexpr uint32_t kStepSlots = 160;
+    static constexpr VkDeviceSize kStepBytes = 96 << 20, kStepEach = 16 << 20;
+    VkDeviceSize step_used_ = 0;
     VkBuffer step_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory step_memory_ = VK_NULL_HANDLE;
     const uint32_t* step_map_ = nullptr;
@@ -9691,11 +9694,11 @@ void Executor::sample_step(uint64_t print, const std::vector<StepBuffer>& buffer
     print_steps();
     if (mesh_probes_ < 1024) return;  // once the scene has settled
     if (std::find(std::begin(kCulling), std::end(kCulling), print) == std::end(kCulling)) return;
-    if (std::count(steps_done_.begin(), steps_done_.end(), print) >= 2) return;
+    if (std::count(steps_done_.begin(), steps_done_.end(), print) >= 1) return;
     const VkContext* c = vk();
     if (!step_buffer_) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = kStepSlots * 256;
+        bi.size = kStepBytes;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vkCreateBuffer(c->device, &bi, nullptr, &step_buffer_) != VK_SUCCESS) return;
         VkMemoryRequirements req;
@@ -9718,22 +9721,22 @@ void Executor::sample_step(uint64_t print, const std::vector<StepBuffer>& buffer
     full_barrier();
     for (const StepBuffer& b : buffers) {
         if (steps_.size() >= kStepSlots) break;
-        const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(b.size, 256)) & ~3u;
+        // The whole buffer, to 16 MB each while the readback buffer has room.
+        VkDeviceSize bytes = std::min<VkDeviceSize>({b.size, kStepEach, kStepBytes - step_used_}) & ~VkDeviceSize{3};
         if (!bytes) continue;
         VkDeviceSize offset = 0;
         const Overlay* o = find_overlay(b.address, bytes, &offset);
-        const VkDeviceSize at = steps_.size() * 256;
-        vkCmdFillBuffer(cmd_, step_buffer_, at, 256, 0);
-        full_barrier();
+        const VkDeviceSize at = step_used_;
         if (o) {
             const VkBufferCopy region{offset, at, bytes};
             vkCmdCopyBuffer(cmd_, o->buffer, step_buffer_, 1, &region);
         } else {
-            uint32_t words[64] = {};
-            memcpy(words, reinterpret_cast<const void*>(b.address), bytes);
-            vkCmdUpdateBuffer(cmd_, step_buffer_, at, bytes, words);
+            // Not on the GPU: game memory as it is now (compute writes without a copy there have been written back).
+            memcpy(reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(step_map_)) + at,
+                   reinterpret_cast<const void*>(b.address), bytes);
         }
-        steps_.push_back({print, b, x, y, z, o != nullptr});
+        step_used_ += bytes;
+        steps_.push_back({print, b, x, y, z, o != nullptr, at, bytes});
     }
     full_barrier();
     note_gpu_work();
@@ -9745,15 +9748,21 @@ void Executor::print_steps() {
     steps_printed_ = true;
     for (size_t k = 0; k < steps_.size(); k++) {
         const StepSample& t = steps_[k];
-        const uint32_t* w = step_map_ + k * 64;
-        const uint32_t words = static_cast<uint32_t>(std::min<uint64_t>(t.buffer.size, 256)) / 4;
-        uint32_t nonzero = 0;
-        for (uint32_t i = 0; i < words; i++) nonzero += w[i] != 0;
-        NVN_LOG("[step] %zu %016llx %u %u %u %s c%u[0x%x] %#llx+%llu %s: %u/%u nonzero, %x %x %x %x %x %x\n", k,
-                static_cast<unsigned long long>(t.print), t.x, t.y, t.z, t.buffer.written ? "W" : "R", t.buffer.cbuf,
-                t.buffer.offset, static_cast<unsigned long long>(t.buffer.address),
-                static_cast<unsigned long long>(t.buffer.size), t.gpu ? "GPU" : "CPU", nonzero, words, w[0], w[1], w[2],
-                w[3], w[4], w[5]);
+        const uint32_t* w = step_map_ + t.at / 4;
+        const size_t words = t.bytes / 4;
+        size_t nonzero = 0, first = words;
+        for (size_t i = 0; i < words; i++)
+            if (w[i]) {
+                if (first == words) first = i;
+                nonzero++;
+            }
+        uint32_t v[4] = {};
+        for (size_t i = 0; i < 4 && first + i < words; i++) v[i] = w[first + i];
+        NVN_LOG("[step] %zu %016llx %s c%u[0x%x] %#llx+%llu (%llu read) %s: %zu/%zu nonzero, first at %zu: %x %x %x %x\n", k,
+                static_cast<unsigned long long>(t.print), t.buffer.written ? "W" : "R", t.buffer.cbuf, t.buffer.offset,
+                static_cast<unsigned long long>(t.buffer.address), static_cast<unsigned long long>(t.buffer.size),
+                static_cast<unsigned long long>(t.bytes), t.gpu ? "GPU" : "CPU", nonzero, words, first * 4, v[0], v[1], v[2],
+                v[3]);
     }
 }
 
@@ -13399,6 +13408,10 @@ VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, V
     ci.stage.module = module;
     ci.stage.pName = "main";
     ci.layout = layout;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
+    size.requiredSubgroupSize = vk()->compute_subgroup;
+    if (size.requiredSubgroupSize) ci.stage.pNext = &size;
     return vkCreateComputePipelines(vk()->device, cache, 1, &ci, nullptr, &p);
 }
 
