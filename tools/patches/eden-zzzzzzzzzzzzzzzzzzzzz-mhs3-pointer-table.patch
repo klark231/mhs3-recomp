@@ -5,7 +5,7 @@
          }
      }};
 +    // Pointers loaded from memory match no declared buffer. For those, the runtime's region table (the descriptor
-+    // with cbuf_index 0x7a; 64 entries of 8 words: start lo, start hi, end lo, -, device address lo, hi, -, -).
++    // with cbuf_index 0x7a; 128 entries of 8 words: start lo, start hi, end lo, -, device address lo, hi, -, -).
 +    size_t table{info.storage_buffers_descriptors.size()};
 +    for (size_t index = 0; index < info.storage_buffers_descriptors.size(); ++index) {
 +        if (info.storage_buffers_descriptors[index].cbuf_index == 0x7a) table = index;
@@ -26,7 +26,7 @@
 +            return OpLoad(U32[1], OpAccessChain(element, ssbos[table].U32, zero, Const(n)));
 +        }};
 +        Id found{false_value}, dev_lo{zero}, dev_hi{zero};
-+        for (u32 entry = 0; entry < 64; ++entry) {
++        for (u32 entry = 0; entry < 128; ++entry) {
 +            const u32 at{entry * 8};
 +            const Id start{word(at)};
 +            const Id hit{OpLogicalAnd(U1, OpIEqual(U1, hi, word(at + 1)),

@@ -1731,6 +1731,8 @@ private:
     };
     std::vector<Region> regions_;
     void add_region(uint64_t pointer);
+    size_t regions_scanned_ = 0;
+    void follow_regions();
     // Culling steps probe: 256 bytes of every buffer of the culling shaders after one dispatch of each, in order.
     struct StepBuffer {
         uint64_t address, size;
@@ -9640,11 +9642,23 @@ void Executor::mesh_writer(const char* what, uint64_t print, uint64_t address, u
     }
 }
 
+// Pointers stored inside the listed regions lead to more regions, as deep as they go (each region scanned once).
+void Executor::follow_regions() {
+    const size_t before = regions_scanned_;
+    for (; regions_scanned_ < regions_.size() && regions_.size() < 128; regions_scanned_++) {
+        const uint64_t start = regions_[regions_scanned_].start, size = regions_[regions_scanned_].size;
+        const auto* words = reinterpret_cast<const uint64_t*>(start);
+        for (uint64_t i = 0; i < size / 8 && regions_.size() < 128; i++) add_region(words[i]);
+    }
+    if (regions_scanned_ != before)
+        NVN_LOG("[mesh] pointer table: %zu regions after following %zu\n", regions_.size(), regions_scanned_);
+}
+
 void Executor::add_region(uint64_t pointer) {
     if (!vk()->buffer_address || (pointer & 3) || pointer < 0x1000000000ull || pointer >= 0x10000000000ull) return;
     for (const Region& r : regions_)
         if (pointer >= r.start && pointer < r.start + r.size) return;
-    if (regions_.size() >= 64) return;
+    if (regions_.size() >= 128) return;
     Region r;
     r.start = pointer & ~uint64_t{0xffff};
     // As far as can be read, to 1 MB; from the pointer's own page if the 64 KB below it can't.
@@ -18416,12 +18430,13 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (leer_tras_dispatch): overlays a leer
     std::vector<ReadInput> read_inputs;
     std::vector<StepBuffer> step_buffers;
-    uint32_t table[64 * 8] = {};  // nvnshader::kTableBank, bound after the other buffers
+    uint32_t table[128 * 8] = {};  // nvnshader::kTableBank, bound after the other buffers
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
         const void* src = nullptr;
         if (r.cbuf_index == nvnshader::kTableBank) {
+            follow_regions();
             for (size_t k = 0; k < regions_.size(); k++) {
                 Region& g = regions_[k];
                 if (g.copied != submit_index_) {  // once per submission
